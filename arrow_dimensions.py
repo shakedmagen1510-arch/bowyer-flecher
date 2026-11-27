@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QLabel,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -133,10 +134,11 @@ def calculate_arrow_properties(
 
 
 class ArrowDimensionsWindow(QWidget):
-    def __init__(self):
+    def __init__(self, target_window=None):
         super().__init__()
         self.setWindowTitle("Arrow Dimensions, Fletching & Drag")
         self.setMinimumWidth(400)
+        self.target_window = None
 
         # 1. בחירת חומר
         self.material_combo = QComboBox()
@@ -196,7 +198,13 @@ class ArrowDimensionsWindow(QWidget):
 
         layout = QVBoxLayout()
         layout.addLayout(form)
+        self.confirm_target_button = QPushButton(
+            "Confirm Arrow & Open Target Shooting"
+        )
+        self.confirm_target_button.clicked.connect(self._open_target_shooting)
+        layout.addWidget(self.confirm_target_button)
         self.setLayout(layout)
+        self.set_target_window(target_window)
 
         # חיבור אירועים
         self.material_combo.currentTextChanged.connect(self._on_material_changed)
@@ -208,6 +216,16 @@ class ArrowDimensionsWindow(QWidget):
 
         # אתחול ראשוני
         self._on_material_changed(self.material_combo.currentText())
+
+    def set_target_window(self, target_window):
+        self.target_window = target_window
+        self.confirm_target_button.setEnabled(target_window is not None)
+
+    def _open_target_shooting(self):
+        if self.target_window is not None:
+            self.target_window.show()
+            self.target_window.raise_()
+            self.target_window.activateWindow()
 
     def _on_material_changed(self, material_key: str):
         limits = MATERIAL_GEOMETRY_LIMITS[material_key]
