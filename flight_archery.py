@@ -143,6 +143,52 @@ def evaluate_spine_and_centershot(
     }
 
 
+def calculate_dispersion_angle_rad(
+    fletch_cd: float,
+    point_weight_grains: float,
+    spine_diff: float,
+    bow_draw_weight_lbs: float,
+    v0_mps: float,
+) -> dict:
+    """Estimate 1-sigma and 90% angular dispersion from arrow and bow stability."""
+    inputs = (
+        fletch_cd,
+        point_weight_grains,
+        spine_diff,
+        bow_draw_weight_lbs,
+        v0_mps,
+    )
+    if not all(math.isfinite(value) for value in inputs):
+        raise ValueError("Dispersion inputs must be finite values.")
+    if fletch_cd <= 0 or point_weight_grains <= 0 or bow_draw_weight_lbs <= 0:
+        raise ValueError("Fletching, point weight, and draw weight must be positive.")
+    if v0_mps < 0:
+        raise ValueError("Launch speed cannot be negative.")
+
+    fletching_factor = (1.0 / fletch_cd) ** 0.8
+    point_factor = 125.0 / max(point_weight_grains, 50.0)
+    spine_force_factor = (
+        1.0
+        + 0.25
+        * (abs(spine_diff) / 500.0)
+        * (bow_draw_weight_lbs / 45.0)
+        * (v0_mps / 55.0)
+    )
+    velocity_factor = max(v0_mps / 55.0, 0.25)
+    sigma_rad = 0.0020 * (
+        fletching_factor
+        * point_factor
+        * spine_force_factor
+        * velocity_factor
+    )
+    sigma_rad = max(0.0008, min(0.006, sigma_rad))
+
+    return {
+        "sigma_rad": sigma_rad,
+        "r90_rad": 1.645 * sigma_rad,
+    }
+
+
 def compute_launch_velocity(arrow_energy_joules: float, arrow_mass_kg: float) -> float:
     """
     Hook function connecting bow stored/transferred energy [J] to arrow launch speed [m/s].
@@ -210,9 +256,12 @@ def simulate_arrow_flight(
         return ax, ay
 
     trajectory_points = [(x, y)]
+    trajectory_samples = [(x, y)]
+    next_trajectory_sample_x = 0.5
     target_hit_y = None
     target_hit_x_offset = None
     target_hit_speed = None
+    target_hit_time = None
     passed_target = False
     landed = False
     flight_time = 0.0
@@ -249,6 +298,19 @@ def simulate_arrow_flight(
         ground_fraction = (
             prev_y / (prev_y - y) if y <= 0.0 and prev_y > 0.0 else None
         )
+        sample_end_x = (
+            prev_x + ground_fraction * (x - prev_x)
+            if ground_fraction is not None
+            else x
+        )
+        sample_end_y = 0.0 if ground_fraction is not None else y
+        while next_trajectory_sample_x <= sample_end_x:
+            sample_fraction = (next_trajectory_sample_x - prev_x) / max(
+                sample_end_x - prev_x, 1e-9
+            )
+            sample_y = prev_y + sample_fraction * (sample_end_y - prev_y)
+            trajectory_samples.append((next_trajectory_sample_x, sample_y))
+            next_trajectory_sample_x += 0.5
 
         if target_distance_m is not None and not passed_target and x >= target_distance_m:
             target_fraction = (target_distance_m - prev_x) / max(x - prev_x, 1e-9)
@@ -256,6 +318,7 @@ def simulate_arrow_flight(
                 passed_target = True
                 target_hit_y = prev_y + target_fraction * (y - prev_y)
                 target_hit_x_offset = target_distance_m * math.tan(lateral_angle_rad)
+                target_hit_time = prev_t + target_fraction * dt
                 target_vx = prev_vx + target_fraction * (vx - prev_vx)
                 target_vy = prev_vy + target_fraction * (vy - prev_vy)
                 target_hit_speed = math.hypot(target_vx, target_vy)
@@ -292,7 +355,9 @@ def simulate_arrow_flight(
         "target_hit_y_m": target_hit_y,
         "target_hit_x_m": target_hit_x_offset,
         "target_hit_speed_mps": target_hit_speed,
+        "target_hit_time_s": target_hit_time,
         "trajectory": trajectory_points,
+        "trajectory_samples": trajectory_samples,
     }
 
 

@@ -139,6 +139,7 @@ class ArrowDimensionsWindow(QWidget):
         self.setWindowTitle("Arrow Dimensions, Fletching & Drag")
         self.setMinimumWidth(400)
         self.target_window = None
+        self.editing_locked = False
 
         # 1. בחירת חומר
         self.material_combo = QComboBox()
@@ -219,7 +220,28 @@ class ArrowDimensionsWindow(QWidget):
 
     def set_target_window(self, target_window):
         self.target_window = target_window
-        self.confirm_target_button.setEnabled(target_window is not None)
+        self.confirm_target_button.setEnabled(
+            target_window is not None and not self.editing_locked
+        )
+
+    def set_editing_locked(self, locked: bool):
+        self.editing_locked = locked
+        for control in (
+            self.material_combo,
+            self.length_spin,
+            self.od_spin,
+            self.point_spin,
+            self.fletch_combo,
+        ):
+            control.setEnabled(not locked)
+
+        material = get_arrow_material(self.material_combo.currentText())
+        self.wall_spin.setEnabled(
+            not locked and material["structure"] != "Solid"
+        )
+        self.confirm_target_button.setEnabled(
+            self.target_window is not None and not locked
+        )
 
     def _open_target_shooting(self):
         if self.target_window is not None:
