@@ -107,8 +107,12 @@ def evaluate_spine_and_centershot(
     offset_sign = (
         1.0 if center_offset_mm > 0 else (-1.0 if center_offset_mm < 0 else 0.0)
     )
-    lateral_angle_rad = (
-        offset_sign * offset_factor * (spine_diff / 100.0) * 0.006
+    lateral_angle_rad = max(
+        -0.025,
+        min(
+            0.025,
+            offset_sign * offset_factor * (spine_diff / 100.0) * 0.0015,
+        ),
     )
 
     if abs(spine_diff) <= 45:

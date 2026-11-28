@@ -5,6 +5,8 @@ from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
+    QDialog,
+    QDialogButtonBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -23,8 +25,9 @@ from flight_archery import (
 )
 
 
-BOARD_SIZE_CM = 100.0
+BOARD_SIZE_CM = 150.0
 BOARD_HALF_SIZE_CM = BOARD_SIZE_CM / 2.0
+TARGET_CENTER_HEIGHT_M = BOARD_SIZE_CM / 200.0
 
 
 class TargetCanvas(QWidget):
@@ -43,7 +46,7 @@ class TargetCanvas(QWidget):
         hit_x_cm: float | None,
         hit_y_cm: float | None,
         in_bounds: bool,
-        short_distance_m: float | None = None,
+        directional_label: str | None = None,
     ):
         self._directional_indicator = None
         coordinates_valid = (
@@ -58,12 +61,23 @@ class TargetCanvas(QWidget):
             and -BOARD_HALF_SIZE_CM <= hit_y_cm <= BOARD_HALF_SIZE_CM
         )
 
-        if short_distance_m is not None:
+        if directional_label is not None:
             self._impact = None
+            if coordinates_valid:
+                max_component = max(abs(hit_x_cm), abs(hit_y_cm))
+                border_scale = (
+                    (BOARD_HALF_SIZE_CM - 2.0) / max_component
+                    if max_component > 0
+                    else 0.0
+                )
+                border_x = hit_x_cm * border_scale
+                border_y = hit_y_cm * border_scale
+            else:
+                border_x, border_y = 0.0, -BOARD_HALF_SIZE_CM + 2.0
             self._directional_indicator = (
-                0.0,
-                -BOARD_HALF_SIZE_CM + 2.0,
-                f"SHORT: -{short_distance_m:.1f} m",
+                border_x,
+                border_y,
+                directional_label,
             )
             self._status_message = ""
         elif in_bounds and inside_board:
@@ -258,12 +272,12 @@ class TargetShootingWindow(QWidget):
         self.setWindowTitle("Target & Shooting Simulator")
         self.arrow_window = arrow_window
         self.last_shot = None
+        self.signed_elevation_diff_m = 0.0
 
         setup_group = QGroupBox("Target & Bow Setup")
         setup_form = QFormLayout()
 
         self.distance_spin = self._spin_box(10.0, 100.0, 30.0, 1.0, " m")
-        self.target_height_spin = self._spin_box(0.5, 3.0, 1.30, 0.05, " m")
         self.energy_spin = self._spin_box(10.0, 120.0, 45.0, 1.0, " J")
         self.draw_weight_spin = self._spin_box(15.0, 120.0, 45.0, 1.0, " lbs")
         self.center_offset_spin = self._spin_box(0.0, 20.0, 5.0, 0.5, " mm")
@@ -275,16 +289,18 @@ class TargetShootingWindow(QWidget):
                 "Center-Shot (0 mm)",
             )
         )
-        self.release_height_spin = self._spin_box(0.5, 2.5, 1.50, 0.05, " m")
-        self.vertical_aim_spin = self._spin_box(0.0, 1500.0, 0.0, 1.0, " cm")
+        self.vertical_aim_spin = self._spin_box(0.0, 10000.0, 0.0, 1.0, " cm")
         self.vertical_aim_direction = QComboBox()
         self.vertical_aim_direction.addItems(("Above Center", "Below Center"))
-        self.horizontal_aim_spin = self._spin_box(0.0, 500.0, 0.0, 1.0, " cm")
+        self.horizontal_aim_spin = self._spin_box(0.0, 3640.0, 0.0, 1.0, " cm")
         self.horizontal_aim_direction = QComboBox()
         self.horizontal_aim_direction.addItems(("Right of Center", "Left of Center"))
+        self.vertical_angle_label = self._angle_readout()
+        self.horizontal_angle_label = self._angle_readout()
+        self.elevation_button = QPushButton("Elevation Change (0.0 m)")
+        self.elevation_button.clicked.connect(self.open_elevation_dialog)
 
         setup_form.addRow("Target Distance:", self.distance_spin)
-        setup_form.addRow("Target Center Height:", self.target_height_spin)
         setup_form.addRow("Energy Transferred to Arrow:", self.energy_spin)
         setup_form.addRow("Bow Draw Weight:", self.draw_weight_spin)
         setup_form.addRow(
@@ -293,23 +309,38 @@ class TargetShootingWindow(QWidget):
                 self.center_offset_spin, self.center_offset_direction
             ),
         )
-        setup_form.addRow("Release Height:", self.release_height_spin)
+        setup_form.addRow(self.elevation_button)
         setup_form.addRow(
             "Vertical Aim Offset:",
             self._directional_control(
-                self.vertical_aim_spin, self.vertical_aim_direction
+                self.vertical_aim_spin,
+                self.vertical_aim_direction,
+                self.vertical_angle_label,
             ),
         )
         setup_form.addRow(
             "Horizontal Aim Offset:",
             self._directional_control(
-                self.horizontal_aim_spin, self.horizontal_aim_direction
+                self.horizontal_aim_spin,
+                self.horizontal_aim_direction,
+                self.horizontal_angle_label,
             ),
+        )
+        self.distance_spin.valueChanged.connect(self._handle_distance_change)
+        self.vertical_aim_spin.valueChanged.connect(self._update_angle_readouts)
+        self.horizontal_aim_spin.valueChanged.connect(self._update_angle_readouts)
+        self.vertical_aim_direction.currentTextChanged.connect(
+            self._update_angle_readouts
+        )
+        self.horizontal_aim_direction.currentTextChanged.connect(
+            self._update_angle_readouts
         )
         self.center_offset_direction.currentTextChanged.connect(
             self._sync_center_offset_control
         )
         self._sync_center_offset_control(self.center_offset_direction.currentText())
+        self._update_aim_limits()
+        self._update_angle_readouts()
         setup_group.setLayout(setup_form)
 
         self.shoot_button = QPushButton("Shoot!")
@@ -371,6 +402,46 @@ class TargetShootingWindow(QWidget):
         self.setLayout(content_layout)
         self.setMinimumSize(1120, 760)
 
+    def open_elevation_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Terrain / Elevation Change")
+        form = QFormLayout(dialog)
+
+        elevation_spin = self._spin_box(
+            0.0, 50.0, abs(self.signed_elevation_diff_m), 0.5, " m"
+        )
+        direction_combo = QComboBox()
+        direction_combo.addItems(
+            ("Target Above Shooter (Uphill)", "Target Below Shooter (Downhill)")
+        )
+        if self.signed_elevation_diff_m < 0:
+            direction_combo.setCurrentIndex(1)
+
+        form.addRow("Elevation Difference:", elevation_spin)
+        form.addRow("Direction:", direction_combo)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            elevation_diff_m = elevation_spin.value()
+            if direction_combo.currentIndex() == 1:
+                elevation_diff_m = -elevation_diff_m
+            self.signed_elevation_diff_m = elevation_diff_m
+            label_value = (
+                f"{elevation_diff_m:+.1f}"
+                if elevation_diff_m != 0
+                else "0.0"
+            )
+            self.elevation_button.setText(f"Elevation Change ({label_value} m)")
+            self._update_aim_limits()
+            self._update_angle_readouts()
+
     @staticmethod
     def _spin_box(minimum, maximum, value, step, suffix):
         spin_box = QDoubleSpinBox()
@@ -382,12 +453,26 @@ class TargetShootingWindow(QWidget):
         return spin_box
 
     @staticmethod
-    def _directional_control(spin_box, direction_combo):
+    def _angle_readout():
+        label = QLabel("+0.00°")
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setMinimumWidth(72)
+        label.setStyleSheet(
+            "QLabel { background-color: #ffffff; color: #27313a; "
+            "border: 1px solid #b8c0c8; border-radius: 3px; "
+            "padding: 4px 6px; font-family: monospace; }"
+        )
+        return label
+
+    @staticmethod
+    def _directional_control(spin_box, direction_combo, angle_label=None):
         control = QWidget()
         layout = QHBoxLayout(control)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(spin_box, 1)
         layout.addWidget(direction_combo, 2)
+        if angle_label is not None:
+            layout.addWidget(angle_label)
         return control
 
     def _sync_center_offset_control(self, direction):
@@ -405,6 +490,51 @@ class TargetShootingWindow(QWidget):
         if self.horizontal_aim_direction.currentText() == "Left of Center":
             horizontal_offset_cm = -horizontal_offset_cm
         return vertical_offset_cm, horizontal_offset_cm
+
+    def _update_aim_limits(self, *_):
+        distance_m = self.distance_spin.value()
+        max_vertical_cm = max(
+            0.0,
+            (
+                distance_m * math.tan(math.radians(45.0))
+                - abs(self.signed_elevation_diff_m)
+            )
+            * 100.0,
+        )
+        max_horizontal_cm = (
+            distance_m * math.tan(math.radians(20.0)) * 100.0
+        )
+        max_vertical_cm = math.floor(max_vertical_cm * 100.0) / 100.0
+        max_horizontal_cm = math.floor(max_horizontal_cm * 100.0) / 100.0
+        self.vertical_aim_spin.setMaximum(max_vertical_cm)
+        self.horizontal_aim_spin.setMaximum(max_horizontal_cm)
+
+    def _handle_distance_change(self, *_):
+        self.vertical_aim_spin.setValue(0.0)
+        self.horizontal_aim_spin.setValue(0.0)
+        self._update_aim_limits()
+        self._update_angle_readouts()
+
+    def _update_angle_readouts(self, *_):
+        distance_m = self.distance_spin.value()
+        aim_vertical_cm, aim_horizontal_cm = self._signed_aim_offsets()
+        target_center_height_m = (
+            TARGET_CENTER_HEIGHT_M + self.signed_elevation_diff_m
+        )
+        release_height_m = TARGET_CENTER_HEIGHT_M
+        vertical_angle_deg = math.degrees(
+            math.atan2(
+                target_center_height_m
+                + aim_vertical_cm / 100.0
+                - release_height_m,
+                distance_m,
+            )
+        )
+        horizontal_angle_deg = math.degrees(
+            math.atan2(aim_horizontal_cm / 100.0, distance_m)
+        )
+        self.vertical_angle_label.setText(f"{vertical_angle_deg:+.2f}°")
+        self.horizontal_angle_label.setText(f"{horizontal_angle_deg:+.2f}°")
 
     def _signed_center_offset_mm(self):
         direction = self.center_offset_direction.currentText()
@@ -451,36 +581,33 @@ class TargetShootingWindow(QWidget):
     @staticmethod
     def _score_impact(dx_cm, dy_cm):
         radius_cm = math.hypot(dx_cm, dy_cm)
-        if radius_cm > BOARD_HALF_SIZE_CM:
-            return 0
-        return max(1, 10 - int(radius_cm // 5.0))
+        ring_width_cm = BOARD_HALF_SIZE_CM / 10.0
+        return max(1, 10 - int(radius_cm // ring_width_cm))
 
     @staticmethod
-    def _directional_offset(value_cm, positive_direction, negative_direction):
-        direction = positive_direction if value_cm >= 0 else negative_direction
-        return f"{abs(value_cm) / 100.0:.2f} m {direction}"
+    def _format_horizontal_offset(dx_cm):
+        direction = "Right" if dx_cm >= 0 else "Left"
+        return f"{abs(dx_cm):.1f} cm {direction}"
 
     @staticmethod
-    def _format_impact(dx_cm, dy_cm, score, in_bounds):
-        horizontal = (
-            "0.0 cm Left/Right"
-            if abs(dx_cm) < 0.1
-            else f"{abs(dx_cm):.1f} cm {'Right' if dx_cm > 0 else 'Left'}"
-        )
-        vertical = (
-            "at center"
-            if abs(dy_cm) < 0.1
-            else f"{abs(dy_cm):.1f} cm "
-            f"{'Above' if dy_cm > 0 else 'Below'} center"
-        )
+    def _format_vertical_offset(dy_cm):
+        direction = "Above" if dy_cm >= 0 else "Below"
+        return f"{abs(dy_cm):.1f} cm {direction} center"
+
+    @classmethod
+    def _format_impact(cls, dx_cm, dy_cm, score, in_bounds):
         result = "Hit" if in_bounds else "Missed"
+        horizontal = cls._format_horizontal_offset(dx_cm)
+        vertical = cls._format_vertical_offset(dy_cm)
         return f"{result} {horizontal}, {vertical} (Score: {score}/10)"
 
     def shoot(self):
         arrow = self._get_arrow_inputs()
         distance_m = self.distance_spin.value()
-        target_center_height_m = self.target_height_spin.value()
-        release_height_m = self.release_height_spin.value()
+        target_center_height_m = (
+            TARGET_CENTER_HEIGHT_M + self.signed_elevation_diff_m
+        )
+        release_height_m = TARGET_CENTER_HEIGHT_M
         aim_vertical_cm, aim_horizontal_cm = self._signed_aim_offsets()
         center_offset_mm = self._signed_center_offset_mm()
 
@@ -509,6 +636,9 @@ class TargetShootingWindow(QWidget):
             arrow_energy_joules=self.energy_spin.value(),
             arrow_mass_kg=arrow["total_mass_kg"],
         )
+        total_lateral_angle_rad = (
+            horizontal_aim_angle_rad + tuning["lateral_angle_rad"]
+        )
         flight = simulate_arrow_flight(
             v0_mps=launch_speed,
             launch_angle_deg=math.degrees(elevation_angle_rad),
@@ -516,7 +646,7 @@ class TargetShootingWindow(QWidget):
             arrow_mass_kg=arrow["total_mass_kg"],
             cd_total=arrow["cd_total"],
             frontal_area_m2=arrow["frontal_area_m2"],
-            lateral_angle_rad=horizontal_aim_angle_rad + tuning["lateral_angle_rad"],
+            lateral_angle_rad=total_lateral_angle_rad,
             target_distance_m=distance_m,
         )
 
@@ -525,18 +655,23 @@ class TargetShootingWindow(QWidget):
         impact = None
         score = 0
         in_bounds = False
-        short_distance_m = 0.0
+        before_distance_m = 0.0
 
         if flight["range_m"] < distance_m or flight["target_hit_y_m"] is None:
-            short_distance_m = max(0.0, distance_m - flight["range_m"])
+            before_distance_m = max(0.0, distance_m - flight["range_m"])
+            landing_x_cm = (
+                flight["range_m"] * math.tan(total_lateral_angle_rad) * 100.0
+            )
+            landing_y_cm = -TARGET_CENTER_HEIGHT_M * 100.0
             diagnostics.append(
-                f"Fell short on the ground {short_distance_m:.2f} m before the target."
+                f"Landed on the ground {before_distance_m:.2f} m BEFORE the target "
+                f"({self._format_horizontal_offset(landing_x_cm)})."
             )
             self.target_canvas.set_impact(
-                None,
-                None,
+                landing_x_cm,
+                landing_y_cm,
                 False,
-                short_distance_m=short_distance_m,
+                directional_label=f"BEFORE: -{before_distance_m:.1f} m",
             )
             recommendations.append(
                 "Aim higher; if it still falls short, use a stronger/heavier bow or increase "
@@ -547,38 +682,45 @@ class TargetShootingWindow(QWidget):
             )
         else:
             dx_cm = flight["target_hit_x_m"] * 100.0
-            dy_cm = (flight["target_hit_y_m"] - target_center_height_m) * 100.0
+            target_hit_local_y_m = (
+                flight["target_hit_y_m"] - self.signed_elevation_diff_m
+            )
+            dy_cm = (target_hit_local_y_m - TARGET_CENTER_HEIGHT_M) * 100.0
             in_bounds = (
-                -BOARD_HALF_SIZE_CM <= dx_cm <= BOARD_HALF_SIZE_CM
-                and -BOARD_HALF_SIZE_CM <= dy_cm <= BOARD_HALF_SIZE_CM
+                abs(dx_cm) <= BOARD_HALF_SIZE_CM
+                and 0.0 <= target_hit_local_y_m <= BOARD_SIZE_CM / 100.0
             )
             in_bounds = bool(in_bounds)
             impact = (dx_cm, dy_cm)
-            score = self._score_impact(dx_cm, dy_cm)
+            score = self._score_impact(dx_cm, dy_cm) if in_bounds else 0
             self.target_canvas.set_impact(dx_cm, dy_cm, in_bounds)
 
             if in_bounds:
-                diagnostics.append(f"Hit the 1.0 m × 1.0 m board; score {score}/10.")
-                if score == 0:
-                    diagnostics.append("Impact is outside the circular scoring rings.")
-            else:
-                x_overrun = max(0.0, abs(dx_cm) - BOARD_HALF_SIZE_CM) / 100.0
-                y_overrun = max(0.0, abs(dy_cm) - BOARD_HALF_SIZE_CM) / 100.0
-                miss_offsets = []
-                if abs(dx_cm) > BOARD_HALF_SIZE_CM:
-                    miss_offsets.append(
-                        self._directional_offset(dx_cm, "Right", "Left")
-                    )
-                if abs(dy_cm) > BOARD_HALF_SIZE_CM:
-                    miss_offsets.append(
-                        self._directional_offset(
-                            dy_cm, "Above center", "Below center"
-                        )
-                    )
                 diagnostics.append(
-                    f"Missed outside 1m×1m target: {', '.join(miss_offsets)} "
-                    f"(past board edge: {x_overrun:.2f} m horizontally, "
-                    f"{y_overrun:.2f} m vertically)."
+                    f"Hit the 1.5 m × 1.5 m board: "
+                    f"{self._format_horizontal_offset(dx_cm)}, "
+                    f"{self._format_vertical_offset(dy_cm)} "
+                    f"(Score: {score}/10)."
+                )
+            else:
+                miss_details = ", ".join(
+                    (
+                        self._format_horizontal_offset(dx_cm),
+                        self._format_vertical_offset(dy_cm),
+                    )
+                )
+                overshoot_m = flight["range_m"] - distance_m
+                diagnostics.append(
+                    f"Missed board ({miss_details}) and landed "
+                    f"{overshoot_m:.2f} m AFTER the target."
+                )
+                landing_x_cm = flight["lateral_drift_m"] * 100.0
+                landing_y_cm = -TARGET_CENTER_HEIGHT_M * 100.0
+                self.target_canvas.set_impact(
+                    landing_x_cm,
+                    landing_y_cm,
+                    False,
+                    directional_label=f"AFTER: +{overshoot_m:.1f} m",
                 )
 
             if abs(dy_cm) < 1.0:
@@ -660,7 +802,7 @@ class TargetShootingWindow(QWidget):
         self.launch_speed_label.setText(f"{launch_speed:.2f} m/s")
         self.range_label.setText(f'{flight["range_m"]:.2f} m')
         self.impact_label.setText(
-            f"Fell short on the ground {short_distance_m:.2f} m before the target"
+            f"Landed on the ground {before_distance_m:.2f} m BEFORE the target"
             if impact is None
             else self._format_impact(impact[0], impact[1], score, in_bounds)
         )
