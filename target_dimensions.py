@@ -1,24 +1,26 @@
+import json
 import math
 import random
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
-    QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
-from arrow_dimensions import FLETCHING_SIZES
-from arrow_material import get_arrow_material
+from arrow_dimensions import FLETCHING_SIZES, calculate_arrow_properties
+from arrow_material import ARROW_MATERIALS, get_arrow_material
+from bow_material import BOW_MATERIALS
 from flight_archery import (
     G,
     calculate_dispersion_angle_rad,
@@ -33,6 +35,248 @@ BOARD_SIZE_CM = 150.0
 BOARD_HALF_SIZE_CM = BOARD_SIZE_CM / 2.0
 TARGET_CENTER_HEIGHT_M = BOARD_SIZE_CM / 200.0
 MAX_SHOTS = 5
+SAVED_BOWS_FILE = Path("saved_bows.json")
+SAVED_ARROWS_FILE = Path("saved_arrows.json")
+CUSTOM_BOW_ENTRY = "Custom / Quick Bow (Manual Weight)"
+CUSTOM_ARROW_ENTRY = "Quick Custom Arrow (No Name)"
+
+
+class LiveSightCanvas(QWidget):
+    HORIZONTAL_FOV_DEG = 18.0
+    VERTICAL_MIN_DEG = -3.0
+    VERTICAL_MAX_DEG = 9.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(210)
+        self.setMinimumWidth(440)
+        self.distance_m = 30.0
+        self.aim_horiz_deg = 0.0
+        self.aim_vert_deg = 0.0
+        self.aim_horizontal_m = 0.0
+        self.aim_vertical_m = 0.0
+        self.update()
+
+    def set_sight_picture(
+        self,
+        distance_m: float,
+        aim_horiz_deg: float,
+        aim_vert_deg: float,
+        aim_horizontal_m: float,
+        aim_vertical_m: float,
+    ):
+        self.distance_m = distance_m
+        self.aim_horiz_deg = aim_horiz_deg
+        self.aim_vert_deg = aim_vert_deg
+        self.aim_horizontal_m = aim_horizontal_m
+        self.aim_vertical_m = aim_vertical_m
+        self.update()
+
+    def sizeHint(self):
+        return QSize(600, 210)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setClipRect(event.rect())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#f4f6f8"))
+
+        margin_left = 42.0
+        margin_right = 18.0
+        margin_top = 18.0
+        margin_bottom = 38.0
+        view = QRectF(
+            margin_left,
+            margin_top,
+            max(1.0, self.width() - margin_left - margin_right),
+            max(1.0, self.height() - margin_top - margin_bottom),
+        )
+        horizontal_scale = view.width() / self.HORIZONTAL_FOV_DEG
+        vertical_scale = view.height() / (
+            self.VERTICAL_MAX_DEG - self.VERTICAL_MIN_DEG
+        )
+        pixels_per_degree = min(horizontal_scale, vertical_scale)
+        view_width = self.HORIZONTAL_FOV_DEG * pixels_per_degree
+        view_height = (
+            self.VERTICAL_MAX_DEG - self.VERTICAL_MIN_DEG
+        ) * pixels_per_degree
+        view = QRectF(
+            view.center().x() - view_width / 2.0,
+            view.center().y() - view_height / 2.0,
+            view_width,
+            view_height,
+        )
+
+        def point_for_angle(horizontal_deg, vertical_deg):
+            return QPointF(
+                view.center().x() + horizontal_deg * pixels_per_degree,
+                view.center().y() - (vertical_deg - 3.0) * pixels_per_degree,
+            )
+
+        painter.setPen(QPen(QColor("#c5cdd4"), 1.0))
+        painter.setBrush(QBrush(QColor("#ffffff")))
+        painter.drawRoundedRect(view, 4.0, 4.0)
+
+        for angle in (-8, -6, -4, -2, 0, 2, 4, 6, 8):
+            tick_x = point_for_angle(angle, 0.0).x()
+            painter.setPen(QPen(QColor("#dce2e7"), 1.0))
+            painter.drawLine(
+                QPointF(tick_x, view.top()),
+                QPointF(tick_x, view.bottom()),
+            )
+            painter.setPen(QPen(QColor("#65717b")))
+            painter.drawLine(
+                QPointF(tick_x, view.bottom() - 3.0),
+                QPointF(tick_x, view.bottom() + 2.0),
+            )
+            painter.drawText(
+                QRectF(tick_x - 20.0, view.bottom() + 4.0, 40.0, 16.0),
+                Qt.AlignmentFlag.AlignCenter,
+                f"{angle:+d}°" if angle else "0°",
+            )
+
+        for angle in (-2, 0, 2, 4, 6, 8):
+            tick_y = point_for_angle(0.0, angle).y()
+            painter.setPen(QPen(QColor("#e4e9ed"), 1.0))
+            painter.drawLine(
+                QPointF(view.left(), tick_y),
+                QPointF(view.right(), tick_y),
+            )
+            painter.setPen(QPen(QColor("#65717b")))
+            painter.drawText(
+                QRectF(2.0, tick_y - 8.0, margin_left - 6.0, 16.0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{angle:+d}°" if angle else "0°",
+            )
+
+        target_angular_size_deg = math.degrees(
+            2.0 * math.atan2(0.75, self.distance_m)
+        )
+        target_size_px = target_angular_size_deg * pixels_per_degree
+        target_center = point_for_angle(0.0, 0.0)
+        target_rect = QRectF(
+            target_center.x() - target_size_px / 2.0,
+            target_center.y() - target_size_px / 2.0,
+            target_size_px,
+            target_size_px,
+        )
+        painter.setPen(QPen(QColor("#52616b"), 1.0))
+        painter.setBrush(QBrush(QColor("#ffffff")))
+        painter.drawRect(target_rect)
+
+        ring_colors = (
+            "#f4d46f",
+            "#f9edbd",
+            "#f4df9b",
+            "#f6e8b8",
+            "#efc0bc",
+            "#f4d8d5",
+            "#c7e0f1",
+            "#dcecf7",
+            "#ffffff",
+            "#f4f5f6",
+        )
+        for index, color in enumerate(ring_colors):
+            ring_side = target_size_px * (1.0 - index / 10.0)
+            ring_rect = QRectF(
+                target_center.x() - ring_side / 2.0,
+                target_center.y() - ring_side / 2.0,
+                ring_side,
+                ring_side,
+            )
+            painter.setPen(QPen(QColor("#ffffff"), 0.8))
+            painter.setBrush(QBrush(QColor(color)))
+            painter.drawEllipse(ring_rect)
+
+        ground_angle_deg = -math.degrees(
+            math.atan2(0.75, self.distance_m)
+        )
+        ground_point = point_for_angle(0.0, ground_angle_deg)
+        painter.setPen(QPen(QColor("#607d8b"), 1.5))
+        painter.drawLine(
+            QPointF(view.left(), ground_point.y()),
+            QPointF(view.right(), ground_point.y()),
+        )
+        painter.setPen(QPen(QColor("#455a64")))
+        painter.drawText(
+            QRectF(view.left() + 5.0, ground_point.y() + 2.0, 130.0, 15.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "Ground (target bottom)",
+        )
+
+        raw_aim_point = point_for_angle(
+            self.aim_horiz_deg,
+            self.aim_vert_deg,
+        )
+        aim_point = QPointF(
+            min(max(raw_aim_point.x(), view.left() + 7.0), view.right() - 7.0),
+            min(max(raw_aim_point.y(), view.top() + 7.0), view.bottom() - 7.0),
+        )
+        outside_x = raw_aim_point.x() < view.left() or raw_aim_point.x() > view.right()
+        outside_y = raw_aim_point.y() < view.top() or raw_aim_point.y() > view.bottom()
+        painter.setPen(QPen(QColor("#1565c0"), 2.5))
+        painter.drawLine(
+            QPointF(aim_point.x() - 7.0, aim_point.y() - 7.0),
+            QPointF(aim_point.x() + 7.0, aim_point.y() + 7.0),
+        )
+        painter.drawLine(
+            QPointF(aim_point.x() - 7.0, aim_point.y() + 7.0),
+            QPointF(aim_point.x() + 7.0, aim_point.y() - 7.0),
+        )
+        if outside_x or outside_y:
+            arrow_direction = QPointF(
+                1.0 if outside_x and self.aim_horiz_deg > 0 else
+                -1.0 if outside_x else 0.0,
+                -1.0 if outside_y and self.aim_vert_deg > 3.0 else
+                1.0 if outside_y else 0.0,
+            )
+            arrow_tip = QPointF(
+                aim_point.x() + arrow_direction.x() * 11.0,
+                aim_point.y() + arrow_direction.y() * 11.0,
+            )
+            arrow_base = QPointF(
+                aim_point.x() + arrow_direction.x() * 3.0,
+                aim_point.y() + arrow_direction.y() * 3.0,
+            )
+            side_vector = QPointF(
+                -arrow_direction.y() * 4.0,
+                arrow_direction.x() * 4.0,
+            )
+            painter.drawPolygon(
+                QPolygonF(
+                    [
+                        arrow_tip,
+                        QPointF(
+                            arrow_base.x() + side_vector.x(),
+                            arrow_base.y() + side_vector.y(),
+                        ),
+                        QPointF(
+                            arrow_base.x() - side_vector.x(),
+                            arrow_base.y() - side_vector.y(),
+                        ),
+                    ]
+                )
+            )
+
+        vertical_direction = "Above" if self.aim_vertical_m >= 0 else "Below"
+        horizontal_direction = "Right" if self.aim_horizontal_m >= 0 else "Left"
+        readout = (
+            f"Aim: {abs(self.aim_vertical_m):.2f} m {vertical_direction}, "
+            f"{abs(self.aim_horizontal_m):.2f} m {horizontal_direction} "
+            f"({self.aim_vert_deg:+.2f}° / {self.aim_horiz_deg:+.2f}°)"
+        )
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor(255, 255, 255, 225)))
+        readout_rect = QRectF(
+            view.left() + 7.0,
+            view.top() + 6.0,
+            min(view.width() - 14.0, 370.0),
+            20.0,
+        )
+        painter.drawRoundedRect(readout_rect, 3.0, 3.0)
+        painter.setPen(QPen(QColor("#1565c0")))
+        painter.drawText(readout_rect, Qt.AlignmentFlag.AlignCenter, readout)
+        painter.end()
 
 
 class TargetCanvas(QWidget):
@@ -709,16 +953,20 @@ class TargetShootingWindow(QWidget):
         self.arrow_window = arrow_window
         self.last_shot = None
         self.trajectory_graph_window = None
-        self.signed_elevation_diff_m = 0.0
         self.shot_history = []
         self.total_score = 0
+        self._setup_form = None
 
         setup_group = QGroupBox("Target & Bow Setup")
         setup_form = QFormLayout()
 
+        self.bow_select_combo = QComboBox()
+        self.arrow_select_combo = QComboBox()
         self.distance_spin = self._spin_box(10.0, 100.0, 30.0, 1.0, " m")
-        self.energy_spin = self._spin_box(10.0, 120.0, 45.0, 1.0, " J")
+        self.energy_spin = self._spin_box(0.1, 1000.0, 45.0, 1.0, " J")
         self.draw_weight_spin = self._spin_box(15.0, 120.0, 45.0, 1.0, " lbs")
+        self.draw_length_label = QLabel("—")
+        self.bow_off_center_label = QLabel("—")
         self.center_offset_spin = self._spin_box(0.0, 20.0, 5.0, 0.5, " mm")
         self.center_offset_direction = QComboBox()
         self.center_offset_direction.addItems(
@@ -736,19 +984,37 @@ class TargetShootingWindow(QWidget):
         self.horizontal_aim_direction.addItems(("Right of Center", "Left of Center"))
         self.vertical_angle_label = self._angle_readout()
         self.horizontal_angle_label = self._angle_readout()
-        self.elevation_button = QPushButton("Elevation Change (0.0 m)")
-        self.elevation_button.clicked.connect(self.open_elevation_dialog)
+        self.live_sight_canvas = LiveSightCanvas()
 
+        self.quick_custom_arrow_group = QGroupBox("Quick Custom Arrow")
+        quick_arrow_form = QFormLayout()
+        self.quick_arrow_weight_spin = self._spin_box(
+            5.0, 200.0, 32.0, 0.5, " g"
+        )
+        self.quick_arrow_spine_spin = self._spin_box(
+            50.0, 2000.0, 500.0, 10.0, ""
+        )
+        self.quick_arrow_point_spin = self._spin_box(
+            0.0, 500.0, 125.0, 5.0, " gr"
+        )
+        quick_arrow_form.addRow("Total Arrow Weight:", self.quick_arrow_weight_spin)
+        quick_arrow_form.addRow("Static Spine:", self.quick_arrow_spine_spin)
+        quick_arrow_form.addRow("Point Weight:", self.quick_arrow_point_spin)
+        self.quick_custom_arrow_group.setLayout(quick_arrow_form)
+        self.quick_custom_arrow_group.hide()
+
+        setup_form.addRow("Bow Library:", self.bow_select_combo)
+        setup_form.addRow("Arrow Library:", self.arrow_select_combo)
+        setup_form.addRow(self.quick_custom_arrow_group)
         setup_form.addRow("Target Distance:", self.distance_spin)
         setup_form.addRow("Energy Transferred to Arrow:", self.energy_spin)
         setup_form.addRow("Bow Draw Weight:", self.draw_weight_spin)
-        setup_form.addRow(
-            "Center-Shot Offset:",
-            self._directional_control(
-                self.center_offset_spin, self.center_offset_direction
-            ),
+        setup_form.addRow("Bow Draw Length:", self.draw_length_label)
+        setup_form.addRow("Bow Off-Center:", self.bow_off_center_label)
+        self.center_offset_control = self._directional_control(
+            self.center_offset_spin, self.center_offset_direction
         )
-        setup_form.addRow(self.elevation_button)
+        setup_form.addRow("Center-Shot Offset:", self.center_offset_control)
         setup_form.addRow(
             "Vertical Aim Offset:",
             self._directional_control(
@@ -765,6 +1031,19 @@ class TargetShootingWindow(QWidget):
                 self.horizontal_angle_label,
             ),
         )
+        self._setup_form = setup_form
+        self.bow_select_combo.currentIndexChanged.connect(
+            self._on_bow_selection_changed
+        )
+        self.arrow_select_combo.currentIndexChanged.connect(
+            self._on_arrow_selection_changed
+        )
+        for control in (
+            self.quick_arrow_weight_spin,
+            self.quick_arrow_spine_spin,
+            self.quick_arrow_point_spin,
+        ):
+            control.valueChanged.connect(self._update_library_energy_preview)
         self.distance_spin.valueChanged.connect(self._handle_distance_change)
         self.vertical_aim_spin.valueChanged.connect(self._update_angle_readouts)
         self.horizontal_aim_spin.valueChanged.connect(self._update_angle_readouts)
@@ -826,6 +1105,14 @@ class TargetShootingWindow(QWidget):
         diagnostics_layout.addWidget(self.diagnostics_label)
         diagnostics_group.setLayout(diagnostics_layout)
 
+        live_sight_group = QGroupBox(
+            "Live Sight Picture (True Angular Scale)"
+        )
+        live_sight_layout = QVBoxLayout()
+        live_sight_layout.setContentsMargins(6, 6, 6, 6)
+        live_sight_layout.addWidget(self.live_sight_canvas)
+        live_sight_group.setLayout(live_sight_layout)
+
         self.target_canvas = TargetCanvas()
         self.trajectory_graph_button = QPushButton("Open X-Y Trajectory Graph")
         self.trajectory_graph_button.setStyleSheet(
@@ -860,14 +1147,216 @@ class TargetShootingWindow(QWidget):
         right_layout = QVBoxLayout()
         right_layout.addWidget(session_bar)
         right_layout.addWidget(self.target_canvas, 3)
+        right_layout.addWidget(live_sight_group)
         right_layout.addWidget(diagnostics_group, 1)
 
         content_layout = QHBoxLayout()
         content_layout.addLayout(left_layout, 1)
         content_layout.addLayout(right_layout, 1)
         self.setLayout(content_layout)
-        self.setMinimumSize(1120, 760)
+        self.setMinimumSize(1180, 860)
+        self.reload_gear_libraries()
         self._update_round_controls()
+
+    def _read_library_records(self, path: Path, label: str) -> list[dict]:
+        if not path.exists():
+            return []
+        try:
+            records = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            QMessageBox.warning(
+                self, f"Could Not Read {label}", f"Could not read {path}:\n{exc}"
+            )
+            return []
+        if not isinstance(records, list):
+            QMessageBox.warning(
+                self, f"Invalid {label}", f"{path} must contain a JSON list."
+            )
+            return []
+        valid_records = [record for record in records if isinstance(record, dict)]
+        if len(valid_records) != len(records):
+            QMessageBox.warning(
+                self,
+                f"Invalid {label}",
+                f"Some invalid records in {path} were skipped.",
+            )
+        return valid_records
+
+    @staticmethod
+    def _bow_option_label(record: dict) -> str:
+        return (
+            f"{record.get('name', 'Unnamed Bow')} "
+            f"({float(record.get('draw_weight_lbs', 0.0)):.1f} lbs @ "
+            f"{float(record.get('draw_length_inches', 0.0)):.1f}\")"
+        )
+
+    @staticmethod
+    def _arrow_option_label(record: dict) -> str:
+        total_weight_g = record.get("total_weight_g", record.get("total_mass_g", 0.0))
+        return (
+            f"{record.get('name', 'Unnamed Arrow')} "
+            f"(spine {float(record.get('spine', 0.0)):.0f}, "
+            f"{float(total_weight_g):.1f} g, "
+            f"{float(record.get('point_weight_grains', 0.0)):.0f} gr point)"
+        )
+
+    def reload_gear_libraries(self):
+        previous_bow = self.bow_select_combo.currentData()
+        previous_arrow = self.arrow_select_combo.currentData()
+        previous_bow_name = previous_bow.get("name") if isinstance(previous_bow, dict) else None
+        previous_arrow_name = previous_arrow.get("name") if isinstance(previous_arrow, dict) else None
+
+        bow_records = self._read_library_records(SAVED_BOWS_FILE, "Bow Library")
+        arrow_records = self._read_library_records(SAVED_ARROWS_FILE, "Arrow Library")
+        bow_records = [
+            record
+            for record in bow_records
+            if record.get("name")
+            and record.get("style_key")
+            and "draw_weight_lbs" in record
+            and "stored_energy_j" in record
+            and "virtual_limb_mass_g" in record
+        ]
+        arrow_records = [
+            record
+            for record in arrow_records
+            if record.get("name")
+            and record.get("material_key") in ARROW_MATERIALS
+            and "spine" in record
+            and "point_weight_grains" in record
+            and ("total_weight_g" in record or "total_mass_g" in record)
+            and ("shaft_length_cm" in record or "length_cm" in record)
+            and ("shaft_diameter_mm" in record or "outer_diameter_mm" in record)
+            and record.get("fletching_type", record.get("fletch_key")) in FLETCHING_SIZES
+        ]
+
+        self.bow_select_combo.blockSignals(True)
+        self.bow_select_combo.clear()
+        for record in bow_records:
+            self.bow_select_combo.addItem(self._bow_option_label(record), record)
+        self.bow_select_combo.addItem(CUSTOM_BOW_ENTRY, CUSTOM_BOW_ENTRY)
+        bow_index = (
+            next(
+                (
+                    index
+                    for index, record in enumerate(bow_records)
+                    if record.get("name") == previous_bow_name
+                ),
+                len(bow_records),
+            )
+            if previous_bow_name
+            else (0 if bow_records else len(bow_records))
+        )
+        self.bow_select_combo.setCurrentIndex(bow_index)
+        self.bow_select_combo.blockSignals(False)
+
+        self.arrow_select_combo.blockSignals(True)
+        self.arrow_select_combo.clear()
+        for record in arrow_records:
+            self.arrow_select_combo.addItem(self._arrow_option_label(record), record)
+        self.arrow_select_combo.addItem(CUSTOM_ARROW_ENTRY, CUSTOM_ARROW_ENTRY)
+        arrow_index = (
+            next(
+                (
+                    index
+                    for index, record in enumerate(arrow_records)
+                    if record.get("name") == previous_arrow_name
+                ),
+                len(arrow_records),
+            )
+            if previous_arrow_name
+            else (0 if arrow_records else len(arrow_records))
+        )
+        self.arrow_select_combo.setCurrentIndex(arrow_index)
+        self.arrow_select_combo.blockSignals(False)
+
+        self._on_bow_selection_changed()
+        self._on_arrow_selection_changed()
+
+    def _selected_bow_record(self) -> dict | None:
+        record = self.bow_select_combo.currentData()
+        return record if isinstance(record, dict) else None
+
+    def _selected_arrow_record(self) -> dict | None:
+        record = self.arrow_select_combo.currentData()
+        return record if isinstance(record, dict) else None
+
+    def _on_bow_selection_changed(self, *_):
+        record = self._selected_bow_record()
+        is_custom = record is None
+        self._setup_form.setRowVisible(self.draw_weight_spin, is_custom)
+        self._setup_form.setRowVisible(self.center_offset_control, is_custom)
+        self.draw_weight_spin.setEnabled(is_custom)
+        self.energy_spin.setReadOnly(not is_custom)
+        self.center_offset_spin.setEnabled(is_custom)
+        self.center_offset_direction.setEnabled(is_custom)
+        if is_custom:
+            self.draw_length_label.setText("Manual")
+            self.bow_off_center_label.setText("Manual center-shot control")
+        else:
+            self.draw_weight_spin.setValue(float(record["draw_weight_lbs"]))
+            self.draw_length_label.setText(
+                f'{float(record.get("draw_length_inches", 0.0)):.1f} in'
+            )
+            self.bow_off_center_label.setText(
+                f'{float(record.get("off_center_mm", 0.0)):.1f} mm'
+            )
+        self._update_library_energy_preview()
+
+    def _on_arrow_selection_changed(self, *_):
+        is_custom = self._selected_arrow_record() is None
+        self.quick_custom_arrow_group.setVisible(is_custom)
+        self._update_library_energy_preview()
+
+    def _selected_arrow_mass_kg(self) -> float:
+        arrow_record = self._selected_arrow_record()
+        if arrow_record is not None:
+            weight_g = float(
+                arrow_record.get(
+                    "total_weight_g", arrow_record.get("total_mass_g", 0.0)
+                )
+            )
+            return weight_g / 1000.0
+        if self.arrow_select_combo.currentData() == CUSTOM_ARROW_ENTRY:
+            return self.quick_arrow_weight_spin.value() / 1000.0
+        return self._get_arrow_inputs()["total_mass_kg"]
+
+    def _saved_bow_arrow_energy(self, bow_record: dict, arrow_mass_kg: float) -> float:
+        stored_energy_j = float(bow_record["stored_energy_j"])
+        virtual_mass_kg = float(bow_record["virtual_limb_mass_g"]) / 1000.0
+        material = BOW_MATERIALS.get(bow_record.get("material_key"))
+        if (
+            material is None
+            or not math.isfinite(stored_energy_j)
+            or stored_energy_j < 0.0
+            or not math.isfinite(virtual_mass_kg)
+            or virtual_mass_kg < 0.0
+            or not math.isfinite(arrow_mass_kg)
+            or arrow_mass_kg <= 0.0
+        ):
+            raise ValueError("Saved bow or arrow contains invalid energy or mass data.")
+        return (
+            material["elastic_recovery_eff"]
+            * stored_energy_j
+            * (arrow_mass_kg / (arrow_mass_kg + virtual_mass_kg))
+        )
+
+    def _update_library_energy_preview(self, *_):
+        bow_record = self._selected_bow_record()
+        if bow_record is None:
+            return
+        try:
+            energy_j = self._saved_bow_arrow_energy(
+                bow_record, self._selected_arrow_mass_kg()
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            QMessageBox.warning(
+                self,
+                "Invalid Saved Gear",
+                f"Could not calculate arrow energy from the selected gear:\n{exc}",
+            )
+            return
+        self.energy_spin.setValue(energy_j)
 
     def _update_round_controls(self):
         shots_fired = len(self.shot_history)
@@ -890,6 +1379,9 @@ class TargetShootingWindow(QWidget):
             self.arrow_window.set_editing_locked(
                 1 <= shots_fired < MAX_SHOTS
             )
+        gear_locked = 1 <= shots_fired < MAX_SHOTS
+        self.bow_select_combo.setEnabled(not gear_locked)
+        self.arrow_select_combo.setEnabled(not gear_locked)
 
     def start_new_round(self):
         self.shot_history.clear()
@@ -913,46 +1405,6 @@ class TargetShootingWindow(QWidget):
         self.arrow_window.show()
         self.arrow_window.raise_()
         self.arrow_window.activateWindow()
-
-    def open_elevation_dialog(self):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Terrain / Elevation Change")
-        form = QFormLayout(dialog)
-
-        elevation_spin = self._spin_box(
-            0.0, 50.0, abs(self.signed_elevation_diff_m), 0.5, " m"
-        )
-        direction_combo = QComboBox()
-        direction_combo.addItems(
-            ("Target Above Shooter (Uphill)", "Target Below Shooter (Downhill)")
-        )
-        if self.signed_elevation_diff_m < 0:
-            direction_combo.setCurrentIndex(1)
-
-        form.addRow("Elevation Difference:", elevation_spin)
-        form.addRow("Direction:", direction_combo)
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok
-            | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        form.addRow(buttons)
-
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            elevation_diff_m = elevation_spin.value()
-            if direction_combo.currentIndex() == 1:
-                elevation_diff_m = -elevation_diff_m
-            self.signed_elevation_diff_m = elevation_diff_m
-            label_value = (
-                f"{elevation_diff_m:+.1f}"
-                if elevation_diff_m != 0
-                else "0.0"
-            )
-            self.elevation_button.setText(f"Elevation Change ({label_value} m)")
-            self._update_aim_limits()
-            self._update_angle_readouts()
 
     def open_trajectory_graph(self):
         if self.trajectory_graph_window is None:
@@ -1013,18 +1465,12 @@ class TargetShootingWindow(QWidget):
 
     def _update_aim_limits(self, *_):
         distance_m = self.distance_spin.value()
-        max_vertical_cm = max(
-            0.0,
-            (
-                distance_m * math.tan(math.radians(45.0))
-                - abs(self.signed_elevation_diff_m)
-            )
-            * 100.0,
+        max_vertical_cm = (
+            distance_m * math.tan(math.radians(45.0)) * 100.0
         )
         max_horizontal_cm = (
             distance_m * math.tan(math.radians(20.0)) * 100.0
         )
-        max_vertical_cm = math.floor(max_vertical_cm * 100.0) / 100.0
         max_horizontal_cm = math.floor(max_horizontal_cm * 100.0) / 100.0
         self.vertical_aim_spin.setMaximum(max_vertical_cm)
         self.horizontal_aim_spin.setMaximum(max_horizontal_cm)
@@ -1038,15 +1484,9 @@ class TargetShootingWindow(QWidget):
     def _update_angle_readouts(self, *_):
         distance_m = self.distance_spin.value()
         aim_vertical_cm, aim_horizontal_cm = self._signed_aim_offsets()
-        target_center_height_m = (
-            TARGET_CENTER_HEIGHT_M + self.signed_elevation_diff_m
-        )
-        release_height_m = TARGET_CENTER_HEIGHT_M
         vertical_angle_deg = math.degrees(
             math.atan2(
-                target_center_height_m
-                + aim_vertical_cm / 100.0
-                - release_height_m,
+                aim_vertical_cm / 100.0,
                 distance_m,
             )
         )
@@ -1055,6 +1495,39 @@ class TargetShootingWindow(QWidget):
         )
         self.vertical_angle_label.setText(f"{vertical_angle_deg:+.2f}°")
         self.horizontal_angle_label.setText(f"{horizontal_angle_deg:+.2f}°")
+        self._update_live_sight_picture(
+            distance_m,
+            aim_vertical_cm,
+            aim_horizontal_cm,
+        )
+
+    def _update_live_sight_picture(
+        self,
+        distance_m=None,
+        aim_vertical_cm=None,
+        aim_horizontal_cm=None,
+    ):
+        if distance_m is None:
+            distance_m = self.distance_spin.value()
+        if aim_vertical_cm is None or aim_horizontal_cm is None:
+            aim_vertical_cm, aim_horizontal_cm = self._signed_aim_offsets()
+
+        aim_vertical_angle_deg = math.degrees(
+            math.atan2(
+                aim_vertical_cm / 100.0,
+                distance_m,
+            )
+        )
+        aim_horiz_angle_deg = math.degrees(
+            math.atan2(aim_horizontal_cm / 100.0, distance_m)
+        )
+        self.live_sight_canvas.set_sight_picture(
+            distance_m=distance_m,
+            aim_horiz_deg=aim_horiz_angle_deg,
+            aim_vert_deg=aim_vertical_angle_deg,
+            aim_horizontal_m=aim_horizontal_cm / 100.0,
+            aim_vertical_m=aim_vertical_cm / 100.0,
+        )
 
     def _signed_center_offset_mm(self):
         direction = self.center_offset_direction.currentText()
@@ -1066,8 +1539,65 @@ class TargetShootingWindow(QWidget):
         return offset_mm
 
     def _get_arrow_inputs(self):
-        if self.arrow_window is None:
+        arrow_record = self._selected_arrow_record()
+        if arrow_record is not None:
+            material_key = arrow_record["material_key"]
+            material = get_arrow_material(material_key)
+            length_cm = float(
+                arrow_record.get("shaft_length_cm", arrow_record.get("length_cm"))
+            )
+            diameter_mm = float(
+                arrow_record.get(
+                    "shaft_diameter_mm", arrow_record.get("outer_diameter_mm")
+                )
+            )
+            wall_thickness_mm = arrow_record.get("wall_thickness_mm")
+            if material["structure"] == "Solid":
+                wall_thickness_mm = None
+            fletch_key = arrow_record.get(
+                "fletching_type", arrow_record.get("fletch_key", "M")
+            )
+            properties = calculate_arrow_properties(
+                material_key=material_key,
+                length_cm=length_cm,
+                outer_diameter_mm=diameter_mm,
+                wall_thickness_mm=wall_thickness_mm,
+                point_weight_grains=float(arrow_record["point_weight_grains"]),
+                fletch_key=fletch_key,
+            )
+            total_mass_g = float(
+                arrow_record.get(
+                    "total_weight_g", arrow_record.get("total_mass_g")
+                )
+            )
             return {
+                "name": arrow_record["name"],
+                "material_key": material_key,
+                "length_cm": length_cm,
+                "outer_diameter_mm": diameter_mm,
+                "wall_thickness_mm": wall_thickness_mm,
+                "point_weight_grains": float(arrow_record["point_weight_grains"]),
+                "total_mass_kg": total_mass_g / 1000.0,
+                "total_mass_g": total_mass_g,
+                "cd_total": float(
+                    arrow_record.get("cd_total", properties["cd_total"])
+                ),
+                "frontal_area_m2": float(
+                    arrow_record.get(
+                        "frontal_area_m2", properties["frontal_area_m2"]
+                    )
+                ),
+                "fletch_cd": float(
+                    arrow_record.get(
+                        "fletch_cd", FLETCHING_SIZES[fletch_key]["base_fletch_cd"]
+                    )
+                ),
+                "static_spine": float(arrow_record["spine"]),
+            }
+
+        if self.arrow_window is None:
+            inputs = {
+                "name": CUSTOM_ARROW_ENTRY,
                 "material_key": "Cedar",
                 "length_cm": 76.0,
                 "outer_diameter_mm": 8.0,
@@ -1078,28 +1608,47 @@ class TargetShootingWindow(QWidget):
                 "cd_total": 1.5,
                 "frontal_area_m2": math.pi / 4.0 * 0.008**2,
                 "fletch_cd": FLETCHING_SIZES["M"]["base_fletch_cd"],
+                "static_spine": 500.0,
+            }
+        else:
+            state = self.arrow_window.get_current_arrow_state()
+            material_key = self.arrow_window.material_combo.currentText()
+            material = get_arrow_material(material_key)
+            fletch_key = self.arrow_window.fletch_combo.currentData()
+            inputs = {
+                "name": "Arrow Builder",
+                "material_key": material_key,
+                "length_cm": self.arrow_window.length_spin.value(),
+                "outer_diameter_mm": self.arrow_window.od_spin.value(),
+                "wall_thickness_mm": (
+                    None
+                    if material["structure"] == "Solid"
+                    else self.arrow_window.wall_spin.value()
+                ),
+                "point_weight_grains": self.arrow_window.point_spin.value(),
+                "total_mass_kg": state["total_mass_kg"],
+                "total_mass_g": state["total_mass_g"],
+                "cd_total": state["cd_total"],
+                "frontal_area_m2": state["frontal_area_m2"],
+                "fletch_cd": FLETCHING_SIZES[fletch_key]["base_fletch_cd"],
+                "static_spine": calculate_static_spine(
+                    material_key=material_key,
+                    outer_diameter_mm=self.arrow_window.od_spin.value(),
+                    wall_thickness_mm=(
+                        None
+                        if material["structure"] == "Solid"
+                        else self.arrow_window.wall_spin.value()
+                    ),
+                )["static_spine"],
             }
 
-        state = self.arrow_window.get_current_arrow_state()
-        material_key = self.arrow_window.material_combo.currentText()
-        material = get_arrow_material(material_key)
-        fletch_key = self.arrow_window.fletch_combo.currentData()
-        return {
-            "material_key": material_key,
-            "length_cm": self.arrow_window.length_spin.value(),
-            "outer_diameter_mm": self.arrow_window.od_spin.value(),
-            "wall_thickness_mm": (
-                None
-                if material["structure"] == "Solid"
-                else self.arrow_window.wall_spin.value()
-            ),
-            "point_weight_grains": self.arrow_window.point_spin.value(),
-            "total_mass_kg": state["total_mass_kg"],
-            "total_mass_g": state["total_mass_g"],
-            "cd_total": state["cd_total"],
-            "frontal_area_m2": state["frontal_area_m2"],
-            "fletch_cd": FLETCHING_SIZES[fletch_key]["base_fletch_cd"],
-        }
+        if self.arrow_select_combo.currentData() == CUSTOM_ARROW_ENTRY:
+            inputs["name"] = CUSTOM_ARROW_ENTRY
+            inputs["total_mass_g"] = self.quick_arrow_weight_spin.value()
+            inputs["total_mass_kg"] = inputs["total_mass_g"] / 1000.0
+            inputs["point_weight_grains"] = self.quick_arrow_point_spin.value()
+            inputs["static_spine"] = self.quick_arrow_spine_spin.value()
+        return inputs
 
     @staticmethod
     def _score_impact(dx_cm, dy_cm):
@@ -1127,16 +1676,24 @@ class TargetShootingWindow(QWidget):
     def _simulate_current_flight(self):
         arrow = self._get_arrow_inputs()
         distance_m = self.distance_spin.value()
-        target_ground_height_m = self.signed_elevation_diff_m
-        target_center_height_m = (
-            TARGET_CENTER_HEIGHT_M + target_ground_height_m
+        bow_record = self._selected_bow_record()
+        bow_draw_weight_lbs = (
+            float(bow_record["draw_weight_lbs"])
+            if bow_record is not None
+            else self.draw_weight_spin.value()
         )
         release_height_m = TARGET_CENTER_HEIGHT_M
         aim_vertical_cm, aim_horizontal_cm = self._signed_aim_offsets()
-        center_offset_mm = self._signed_center_offset_mm()
+        if bow_record is None:
+            center_offset_mm = self._signed_center_offset_mm()
+        else:
+            center_offset_mm = (
+                float(bow_record.get("off_center_mm", 0.0))
+                + arrow["outer_diameter_mm"] / 2.0
+            )
 
         elevation_angle_rad = math.atan2(
-            target_center_height_m + aim_vertical_cm / 100.0 - release_height_m,
+            aim_vertical_cm / 100.0,
             distance_m,
         )
         horizontal_aim_angle_rad = math.atan2(
@@ -1149,15 +1706,22 @@ class TargetShootingWindow(QWidget):
             outer_diameter_mm=arrow["outer_diameter_mm"],
             wall_thickness_mm=arrow["wall_thickness_mm"],
         )
+        if arrow.get("static_spine") is not None:
+            spine["static_spine"] = arrow["static_spine"]
         tuning = evaluate_spine_and_centershot(
             static_spine=spine["static_spine"],
             arrow_length_cm=arrow["length_cm"],
             point_weight_grains=arrow["point_weight_grains"],
             center_offset_mm=center_offset_mm,
-            bow_draw_weight_lbs=self.draw_weight_spin.value(),
+            bow_draw_weight_lbs=bow_draw_weight_lbs,
+        )
+        arrow_energy_j = (
+            self._saved_bow_arrow_energy(bow_record, arrow["total_mass_kg"])
+            if bow_record is not None
+            else self.energy_spin.value()
         )
         launch_speed = compute_launch_velocity(
-            arrow_energy_joules=self.energy_spin.value(),
+            arrow_energy_joules=arrow_energy_j,
             arrow_mass_kg=arrow["total_mass_kg"],
         )
         total_lateral_angle_rad = (
@@ -1176,7 +1740,13 @@ class TargetShootingWindow(QWidget):
         return {
             "arrow": arrow,
             "distance_m": distance_m,
-            "target_ground_height_m": target_ground_height_m,
+            "bow_draw_weight_lbs": bow_draw_weight_lbs,
+            "arrow_energy_j": arrow_energy_j,
+            "bow_draw_length_inches": (
+                float(bow_record.get("draw_length_inches", 0.0))
+                if bow_record is not None
+                else None
+            ),
             "release_height_m": release_height_m,
             "aim_vertical_cm": aim_vertical_cm,
             "aim_horizontal_cm": aim_horizontal_cm,
@@ -1247,7 +1817,6 @@ class TargetShootingWindow(QWidget):
             **simulation["flight"],
             **telemetry,
             "target_distance_m": simulation["distance_m"],
-            "target_ground_height_m": simulation["target_ground_height_m"],
             "release_height_m": simulation["release_height_m"],
         }
 
@@ -1274,7 +1843,7 @@ class TargetShootingWindow(QWidget):
             fletch_cd=arrow["fletch_cd"],
             point_weight_grains=arrow["point_weight_grains"],
             spine_diff=tuning["spine_diff"],
-            bow_draw_weight_lbs=self.draw_weight_spin.value(),
+            bow_draw_weight_lbs=simulation["bow_draw_weight_lbs"],
             v0_mps=launch_speed,
         )
         sigma_cm = distance_m * dispersion["sigma_rad"] * 100.0
@@ -1321,11 +1890,8 @@ class TargetShootingWindow(QWidget):
             )
         else:
             det_dx_cm = flight["target_hit_x_m"] * 100.0
-            target_hit_local_y_m = (
-                flight["target_hit_y_m"] - self.signed_elevation_diff_m
-            )
             det_dy_cm = (
-                target_hit_local_y_m - TARGET_CENTER_HEIGHT_M
+                flight["target_hit_y_m"] - TARGET_CENTER_HEIGHT_M
             ) * 100.0
             hit_dx_cm = det_dx_cm + random.gauss(0.0, sigma_cm)
             hit_dy_cm = det_dy_cm + random.gauss(0.0, sigma_cm)
@@ -1424,8 +1990,8 @@ class TargetShootingWindow(QWidget):
             recommendations.append("Spine is well matched.")
 
         self.arrow_summary_label.setText(
-            f'{arrow["material_key"]} | {arrow["length_cm"]:.1f} cm | '
-            f'{arrow["total_mass_g"]:.1f} g'
+            f'{arrow["name"]} | {arrow["material_key"]} | '
+            f'{arrow["length_cm"]:.1f} cm | {arrow["total_mass_g"]:.1f} g'
         )
         self.aim_label.setText(
             f"{math.degrees(elevation_angle_rad):.2f}° / "
@@ -1463,10 +2029,14 @@ class TargetShootingWindow(QWidget):
             "ring_score": score,
             "in_bounds": in_bounds,
             "center_offset_mm": center_offset_mm,
+            "bow_draw_weight_lbs": simulation["bow_draw_weight_lbs"],
+            "bow_draw_length_inches": simulation["bow_draw_length_inches"],
+            "arrow_energy_j": simulation["arrow_energy_j"],
+            "arrow_name": arrow["name"],
+            "arrow_static_spine": spine["static_spine"],
             "vertical_aim_offset_cm": aim_vertical_cm,
             "horizontal_aim_offset_cm": aim_horizontal_cm,
             "target_distance_m": distance_m,
-            "target_ground_height_m": simulation["target_ground_height_m"],
             "release_height_m": release_height_m,
             "arrow_mass_kg": arrow["total_mass_kg"],
         }

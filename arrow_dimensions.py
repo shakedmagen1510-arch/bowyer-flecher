@@ -4,18 +4,24 @@ Arrow geometry, fletching sizes, total arrow weight, and drag coefficient (Cd) c
 """
 
 import math
+import json
+from pathlib import Path
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QInputDialog,
     QLabel,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
 )
 from arrow_material import ARROW_MATERIALS, get_arrow_material
+from flight_archery import calculate_static_spine
 
 GRAINS_PER_GRAM = 15.4323584
+SAVED_ARROWS_FILE = Path("saved_arrows.json")
 
 # טווחי קוטר (מ"מ) ועובי דופן ברירת מחדל (מ"מ) לפי חומר
 MATERIAL_GEOMETRY_LIMITS = {
@@ -199,6 +205,9 @@ class ArrowDimensionsWindow(QWidget):
 
         layout = QVBoxLayout()
         layout.addLayout(form)
+        self.save_arrow_button = QPushButton("Save Arrow to Library...")
+        self.save_arrow_button.clicked.connect(self._save_arrow_to_library)
+        layout.addWidget(self.save_arrow_button)
         self.confirm_target_button = QPushButton(
             "Confirm Arrow & Open Target Shooting"
         )
@@ -245,9 +254,116 @@ class ArrowDimensionsWindow(QWidget):
 
     def _open_target_shooting(self):
         if self.target_window is not None:
+            if hasattr(self.target_window, "reload_gear_libraries"):
+                self.target_window.reload_gear_libraries()
             self.target_window.show()
             self.target_window.raise_()
             self.target_window.activateWindow()
+
+    def _save_arrow_to_library(self):
+        state = self.get_current_arrow_state()
+        material_key = self.material_combo.currentText()
+        material = get_arrow_material(material_key)
+        wall = None if material["structure"] == "Solid" else self.wall_spin.value()
+        fletch_key = self.fletch_combo.currentData()
+        spine = calculate_static_spine(
+            material_key=material_key,
+            outer_diameter_mm=self.od_spin.value(),
+            wall_thickness_mm=wall,
+        )["static_spine"]
+        default_name = f"{material_key} {spine:.0f} spine arrow"
+        name, accepted = QInputDialog.getText(
+            self,
+            "Save Arrow to Library",
+            "Enter a name for this arrow:",
+            text=default_name,
+        )
+        if not accepted or not name.strip():
+            return
+
+        fletch = FLETCHING_SIZES[fletch_key]
+        arrow_record = {
+            "name": name.strip(),
+            "spine": spine,
+            "static_spine": spine,
+            "total_weight_g": state["total_mass_g"],
+            "total_weight_grains": state["total_mass_grains"],
+            "total_mass_g": state["total_mass_g"],
+            "total_mass_grains": state["total_mass_grains"],
+            "total_mass_kg": state["total_mass_kg"],
+            "point_weight_grains": self.point_spin.value(),
+            "shaft_length_cm": self.length_spin.value(),
+            "length_cm": self.length_spin.value(),
+            "shaft_diameter_mm": self.od_spin.value(),
+            "outer_diameter_mm": self.od_spin.value(),
+            "material_key": material_key,
+            "wall_thickness_mm": wall,
+            "fletching_type": fletch_key,
+            "fletch_key": fletch_key,
+            "fletching_label": fletch["label"],
+            "fletching_length_in": fletch["length_in"],
+            "fletching_height_in": fletch["height_in"],
+            "fletching_weight_grains": fletch["weight_grains"],
+            "fletch_cd": fletch["base_fletch_cd"],
+            "cd_total": state["cd_total"],
+            "frontal_area_m2": state["frontal_area_m2"],
+            "shaft_mass_g": state["shaft_mass_g"],
+            "shaft_mass_grains": state["shaft_mass_grains"],
+            "gpi": state["gpi"],
+        }
+
+        existing = []
+        if SAVED_ARROWS_FILE.exists():
+            try:
+                existing = json.loads(
+                    SAVED_ARROWS_FILE.read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError) as exc:
+                QMessageBox.critical(
+                    self,
+                    "Could Not Save Arrow",
+                    f"Could not read the arrow library:\n{exc}",
+                )
+                return
+        if not isinstance(existing, list):
+            QMessageBox.critical(
+                self,
+                "Could Not Save Arrow",
+                "The arrow library must contain a JSON list.",
+            )
+            return
+        if any(not isinstance(record, dict) for record in existing):
+            QMessageBox.critical(
+                self,
+                "Could Not Save Arrow",
+                "The arrow library contains an invalid record.",
+            )
+            return
+
+        existing = [record for record in existing if record.get("name") != name.strip()]
+        existing.append(arrow_record)
+        try:
+            SAVED_ARROWS_FILE.write_text(
+                json.dumps(existing, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            QMessageBox.critical(
+                self,
+                "Could Not Save Arrow",
+                f"Could not write the arrow library:\n{exc}",
+            )
+            return
+
+        if (
+            self.target_window is not None
+            and hasattr(self.target_window, "reload_gear_libraries")
+        ):
+            self.target_window.reload_gear_libraries()
+        QMessageBox.information(
+            self,
+            "Arrow Saved",
+            f"Saved '{arrow_record['name']}' to {SAVED_ARROWS_FILE}.",
+        )
 
     def _on_material_changed(self, material_key: str):
         limits = MATERIAL_GEOMETRY_LIMITS[material_key]
