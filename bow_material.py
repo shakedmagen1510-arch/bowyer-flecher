@@ -212,6 +212,72 @@ BOW_MATERIALS = {
     },
 }
 
+_BOW_WOOD_COLORS = {
+    "Yew": {
+        "two_tone": True,
+        "back_hex": "#f5e6b8",
+        "belly_hex": "#b54926",
+    },
+    "White Mulberry": {
+        "two_tone": True,
+        "back_hex": "#f3e2b3",
+        "belly_hex": "#8c5322",
+    },
+    "Red Mulberry": {
+        "two_tone": True,
+        "back_hex": "#f3e2b3",
+        "belly_hex": "#8c5322",
+    },
+    "Osage Orange": {
+        "two_tone": False,
+        "back_hex": "#e89f17",
+        "belly_hex": "#d98a0c",
+    },
+    "Red Oak": {
+        "two_tone": False,
+        "back_hex": "#8c5828",
+        "belly_hex": "#7a491e",
+    },
+    "Ash": {
+        "two_tone": False,
+        "back_hex": "#d4b88c",
+        "belly_hex": "#c5a779",
+    },
+    "Eastern Red Cedar": {
+        "two_tone": False,
+        "back_hex": "#b88856",
+        "belly_hex": "#a97849",
+    },
+    "Hackberry": {
+        "two_tone": False,
+        "back_hex": "#c49b67",
+        "belly_hex": "#ad8251",
+    },
+    "Hickory": {
+        "two_tone": False,
+        "back_hex": "#b88856",
+        "belly_hex": "#a97849",
+    },
+    "Black Locust": {
+        "two_tone": False,
+        "back_hex": "#9c6f34",
+        "belly_hex": "#855c2a",
+    },
+    "Hard Maple": {
+        "two_tone": False,
+        "back_hex": "#dfc498",
+        "belly_hex": "#cfb486",
+    },
+    "Bamboo": {
+        "two_tone": False,
+        "back_hex": "#c4a26a",
+        "belly_hex": "#ad8a55",
+    },
+}
+
+for _material_key, _material in BOW_MATERIALS.items():
+    _material["colors"] = _BOW_WOOD_COLORS[_material_key]
+
 BOW_BACKINGS = {
     "None (Self-Bow)": {
         "tensile_multiplier": 1.00,

@@ -68,6 +68,7 @@ def evaluate_spine_and_centershot(
     point_weight_grains: float,
     center_offset_mm: float,
     bow_draw_weight_lbs: float,
+    draw_length_inches: float = 28.0,
 ) -> dict:
     """
     Compare arrow dynamic spine against required spine given bow draw weight and center-shot offset.
@@ -80,6 +81,7 @@ def evaluate_spine_and_centershot(
         point_weight_grains,
         center_offset_mm,
         bow_draw_weight_lbs,
+        draw_length_inches,
     )
     if not all(math.isfinite(value) for value in inputs):
         raise ValueError("Spine and bow inputs must be finite values.")
@@ -87,13 +89,17 @@ def evaluate_spine_and_centershot(
         raise ValueError("Spine and arrow dimensions must be positive.")
     if bow_draw_weight_lbs <= 0:
         raise ValueError("Bow draw weight must be greater than zero.")
+    if draw_length_inches <= 0:
+        raise ValueError("Bow draw length must be greater than zero.")
 
     length_in = arrow_length_cm / 2.54
 
     # תיקוני Spine דינמי (אורך וראש משנים את הקשיחות האפקטיבית בירי)
     length_effect = (length_in - 28.0) * 25.0
     point_effect = ((point_weight_grains - 125.0) / 25.0) * 15.0
-    dynamic_spine = static_spine + length_effect + point_effect
+    dynamic_spine = (
+        static_spine + length_effect + point_effect
+    ) * (draw_length_inches / 28.0)
 
     # Spine מומלץ לפי משקל הקשת וקיזוז חלון הירי (Center Offset)
     # קשת 45 lbs ב-Center Shot (0 mm) דורשת כ-~500 spine; כל 5 מ"מ offset מוסיפים ~35 spine (חץ רך יותר)
@@ -149,6 +155,7 @@ def calculate_dispersion_angle_rad(
     spine_diff: float,
     bow_draw_weight_lbs: float,
     v0_mps: float,
+    foc_percent: float = 12.0,
 ) -> dict:
     """Estimate 1-sigma and 90% angular dispersion from arrow and bow stability."""
     inputs = (
@@ -157,6 +164,7 @@ def calculate_dispersion_angle_rad(
         spine_diff,
         bow_draw_weight_lbs,
         v0_mps,
+        foc_percent,
     )
     if not all(math.isfinite(value) for value in inputs):
         raise ValueError("Dispersion inputs must be finite values.")
@@ -164,9 +172,15 @@ def calculate_dispersion_angle_rad(
         raise ValueError("Fletching, point weight, and draw weight must be positive.")
     if v0_mps < 0:
         raise ValueError("Launch speed cannot be negative.")
+    if foc_percent <= 0:
+        raise ValueError("Arrow FOC must be greater than zero.")
 
     fletching_factor = (1.0 / fletch_cd) ** 0.8
     point_factor = 125.0 / max(point_weight_grains, 50.0)
+    # Bound stability adjustment relative to the conventional 12% FOC baseline.
+    foc_stability_factor = max(
+        0.75, min(1.5, 12.0 / max(foc_percent, 2.0))
+    )
     spine_force_factor = (
         1.0
         + 0.25
@@ -178,6 +192,7 @@ def calculate_dispersion_angle_rad(
     sigma_rad = 0.0020 * (
         fletching_factor
         * point_factor
+        * foc_stability_factor
         * spine_force_factor
         * velocity_factor
     )

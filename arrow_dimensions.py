@@ -6,10 +6,21 @@ Arrow geometry, fletching sizes, total arrow weight, and drag coefficient (Cd) c
 import math
 import json
 from pathlib import Path
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFontMetricsF,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QGroupBox,
     QInputDialog,
     QLabel,
     QMessageBox,
@@ -71,6 +82,303 @@ FLETCHING_SIZES = {
 }
 
 
+class ArrowPreviewCanvas(QWidget):
+    """Proportional side-view preview of the currently configured arrow."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(620, 175)
+        self._arrow = None
+
+    def set_arrow(
+        self,
+        shaft_length_cm,
+        shaft_diameter_mm,
+        fletching_length_cm,
+        fletching_height_mm,
+        point_weight_grains,
+        material_key,
+        fletching_type,
+        static_spine,
+        foc_percent,
+    ):
+        self._arrow = {
+            "shaft_length_cm": shaft_length_cm,
+            "shaft_diameter_mm": shaft_diameter_mm,
+            "fletching_length_cm": fletching_length_cm,
+            "fletching_height_mm": fletching_height_mm,
+            "point_weight_grains": point_weight_grains,
+            "material_key": material_key,
+            "fletching_type": fletching_type,
+            "static_spine": static_spine,
+            "foc_percent": foc_percent,
+        }
+        self.update()
+
+    @staticmethod
+    def _point_length_mm(weight_grains):
+        if weight_grains <= 175.0:
+            return 14.0 + (max(70.0, weight_grains) - 70.0) * (20.0 / 105.0)
+        return 34.0 + (min(weight_grains, 250.0) - 175.0) * (21.0 / 75.0)
+
+    @staticmethod
+    def _feather_colors(fletching_type):
+        key = str(fletching_type or "").upper()
+        if key == "XL" or "FLU" in key:
+            return (QColor("#e53935"),)
+        if key in {"S", "XS"} or "TARGET" in key:
+            return (QColor("#f4c430"),)
+        if key == "M":
+            return QColor("#1e1e1e"), QColor("#6e472b")
+        if key == "L":
+            return QColor("#4e3219"), QColor("#b5835a")
+        return QColor("#1e1e1e"), QColor("#f5f5f5")
+
+    def _draw_feather(
+        self, painter, x_start, x_end, center_y, height_px, radius_px, colors, upper
+    ):
+        sign = -1.0 if upper else 1.0
+        root_y = center_y + sign * radius_px * 0.55
+        feather_path = QPainterPath()
+        feather_path.moveTo(x_start, root_y)
+        feather_path.lineTo(
+            x_start + (x_end - x_start) * 0.12,
+            center_y + sign * height_px * 0.64,
+        )
+        feather_path.lineTo(
+            x_start + (x_end - x_start) * 0.38,
+            center_y + sign * height_px,
+        )
+        feather_path.lineTo(x_end, center_y + sign * height_px * 0.25)
+        feather_path.lineTo(x_end, center_y + sign * radius_px * 0.3)
+        feather_path.closeSubpath()
+
+        painter.save()
+        painter.setPen(QPen(QColor("#5d4037"), 0.8))
+        painter.setBrush(QBrush(colors[0]))
+        painter.drawPath(feather_path)
+        if len(colors) > 1:
+            painter.setClipPath(feather_path)
+            bounds = feather_path.boundingRect()
+            stripe_index = 0
+            x = int(bounds.left() - bounds.height())
+            while x < bounds.right() + bounds.height():
+                painter.setPen(QPen(colors[(stripe_index + 1) % len(colors)], 2.2))
+                painter.drawLine(
+                    QPointF(x, bounds.bottom() + 2.0),
+                    QPointF(x + bounds.height(), bounds.top() - 2.0),
+                )
+                stripe_index += 1
+                x += 7
+        painter.restore()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#fbfcfd"))
+        painter.setPen(QPen(QColor("#d6dde2"), 1.0))
+        painter.drawRoundedRect(self.rect().adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0)
+        if self._arrow is None:
+            painter.setPen(QPen(QColor("#546e7a")))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Arrow preview")
+            painter.end()
+            return
+
+        arrow = self._arrow
+        shaft_length_mm = float(arrow["shaft_length_cm"]) * 10.0
+        shaft_diameter_mm = float(arrow["shaft_diameter_mm"])
+        fletch_length_mm = min(
+            shaft_length_mm * 0.45,
+            float(arrow["fletching_length_cm"]) * 10.0,
+        )
+        fletch_height_mm = float(arrow["fletching_height_mm"])
+        point_weight = float(arrow["point_weight_grains"])
+        point_length_mm = self._point_length_mm(point_weight)
+        point_width_mm = shaft_diameter_mm
+
+        if point_weight > 175.0:
+            point_width_mm += (min(point_weight, 250.0) - 175.0) * 0.20
+
+        total_length_mm = shaft_length_mm + point_length_mm
+        margin_x = 28.0
+        axis_y = min(66.0, self.height() * 0.38)
+        ruler_y = self.height() - 42.0
+        vertical_extent_mm = max(
+            fletch_height_mm,
+            point_width_mm / 2.0,
+            shaft_diameter_mm / 2.0,
+        )
+        scale_x = (self.width() - 2.0 * margin_x) / total_length_mm
+        scale_y = max(1.0, (ruler_y - axis_y - 18.0) / vertical_extent_mm)
+        scale = min(scale_x, scale_y)
+        shaft_start_x = margin_x
+        shaft_end_x = shaft_start_x + shaft_length_mm * scale
+        point_tip_x = shaft_end_x + point_length_mm * scale
+        center = axis_y
+        shaft_radius = max(0.8, shaft_diameter_mm * scale / 2.0)
+
+        material_key = str(arrow["material_key"])
+        if "carbon" in material_key.lower():
+            shaft_color = QColor("#1b1e23")
+        elif "fiberglass" in material_key.lower():
+            shaft_color = QColor("#8a929a")
+        elif "bamboo" in material_key.lower():
+            shaft_color = QColor("#5c3a21")
+        else:
+            shaft_color = QColor("#c89666")
+
+        shaft_rect = QRectF(
+            shaft_start_x,
+            center - shaft_radius,
+            shaft_end_x - shaft_start_x,
+            shaft_radius * 2.0,
+        )
+        painter.setPen(QPen(QColor("#343a40"), 0.8))
+        painter.setBrush(QBrush(shaft_color))
+        painter.drawRoundedRect(shaft_rect, shaft_radius, shaft_radius)
+        if "carbon" in material_key.lower():
+            painter.setPen(QPen(QColor("#737981"), max(0.7, shaft_radius * 0.25)))
+            painter.drawLine(
+                QPointF(shaft_start_x + 5.0 * scale, center - shaft_radius * 0.38),
+                QPointF(shaft_end_x - 2.0 * scale, center - shaft_radius * 0.38),
+            )
+        elif "bamboo" in material_key.lower():
+            painter.setPen(QPen(QColor("#392414"), max(1.0, shaft_radius * 0.35)))
+            for fraction in (0.32, 0.61, 0.84):
+                node_x = shaft_start_x + (shaft_end_x - shaft_start_x) * fraction
+                painter.drawLine(
+                    QPointF(node_x, center - shaft_radius),
+                    QPointF(node_x, center + shaft_radius),
+                )
+
+        fletch_start_x = shaft_start_x + 6.0 * scale
+        fletch_end_x = min(shaft_end_x, fletch_start_x + fletch_length_mm * scale)
+        if fletch_end_x > fletch_start_x:
+            feather_height_px = fletch_height_mm * scale
+            colors = self._feather_colors(arrow["fletching_type"])
+            self._draw_feather(
+                painter,
+                fletch_start_x,
+                fletch_end_x,
+                center,
+                feather_height_px,
+                shaft_radius,
+                colors,
+                upper=True,
+            )
+            self._draw_feather(
+                painter,
+                fletch_start_x,
+                fletch_end_x,
+                center,
+                feather_height_px,
+                shaft_radius,
+                colors,
+                upper=False,
+            )
+
+        nock_width = 5.0 * scale
+        nock_path = QPainterPath()
+        nock_path.moveTo(shaft_start_x, center - shaft_radius * 1.15)
+        nock_path.lineTo(shaft_start_x + nock_width, center - shaft_radius * 0.75)
+        nock_path.lineTo(shaft_start_x + nock_width, center + shaft_radius * 0.75)
+        nock_path.lineTo(shaft_start_x, center + shaft_radius * 1.15)
+        nock_path.closeSubpath()
+        painter.setPen(QPen(QColor("#455a64"), 0.8))
+        painter.setBrush(QBrush(QColor("#dce3e8")))
+        painter.drawPath(nock_path)
+
+        point_fill = QColor("#cfd8dc")
+        point_outline = QPen(QColor("#607d8b"), 1.2)
+        painter.setPen(point_outline)
+        painter.setBrush(QBrush(point_fill))
+        if point_weight <= 175.0:
+            point_polygon = QPolygonF(
+                [
+                    QPointF(shaft_end_x, center - shaft_radius),
+                    QPointF(point_tip_x, center),
+                    QPointF(shaft_end_x, center + shaft_radius),
+                ]
+            )
+        else:
+            flare_x = shaft_end_x + point_length_mm * scale * 0.38
+            flare_half_width = point_width_mm * scale / 2.0
+            point_polygon = QPolygonF(
+                [
+                    QPointF(shaft_end_x, center - shaft_radius),
+                    QPointF(flare_x, center - flare_half_width),
+                    QPointF(point_tip_x, center),
+                    QPointF(flare_x, center + flare_half_width),
+                    QPointF(shaft_end_x, center + shaft_radius),
+                ]
+            )
+        painter.drawPolygon(point_polygon)
+        painter.setPen(QPen(QColor("#ffffff"), 0.8))
+        painter.drawLine(
+            QPointF(shaft_end_x + 1.0 * scale, center - shaft_radius * 0.4),
+            QPointF(point_tip_x - 2.0 * scale, center),
+        )
+
+        foc_percent = float(arrow["foc_percent"])
+        static_spine = float(arrow["static_spine"])
+        foc_x = shaft_start_x + shaft_length_mm * (0.5 + foc_percent / 100.0) * scale
+        painter.setPen(QPen(QColor("#c62828"), 1.0, Qt.PenStyle.DashLine))
+        painter.drawLine(QPointF(foc_x, center + shaft_radius + 1.0), QPointF(foc_x, ruler_y))
+        painter.setPen(QPen(QColor("#c62828")))
+        painter.setBrush(QBrush(QColor("#e53935")))
+        painter.drawPolygon(
+            QPolygonF(
+                [
+                    QPointF(foc_x, ruler_y - 23.0),
+                    QPointF(foc_x - 5.0, ruler_y - 15.0),
+                    QPointF(foc_x + 5.0, ruler_y - 15.0),
+                ]
+            )
+        )
+        painter.drawText(
+            QRectF(foc_x - 28.0, ruler_y - 15.0, 56.0, 15.0),
+            Qt.AlignmentFlag.AlignCenter,
+            "▲ FOC",
+        )
+
+        painter.setPen(QPen(QColor("#546e7a"), 1.0))
+        painter.drawLine(QPointF(shaft_start_x, ruler_y), QPointF(point_tip_x, ruler_y))
+        for endpoint_x, direction in ((shaft_start_x, 1.0), (point_tip_x, -1.0)):
+            painter.drawLine(
+                QPointF(endpoint_x, ruler_y),
+                QPointF(endpoint_x + direction * 5.0, ruler_y - 3.0),
+            )
+            painter.drawLine(
+                QPointF(endpoint_x, ruler_y),
+                QPointF(endpoint_x + direction * 5.0, ruler_y + 3.0),
+            )
+
+        total_length_cm = total_length_mm / 10.0
+        readout = (
+            f"Total {total_length_cm:.1f} cm | Ø {shaft_diameter_mm:.1f} mm | "
+            f"Spine {static_spine:.0f} | ▲ FOC {foc_percent:.1f}% | "
+            f"Point {point_weight:.0f} gr"
+        )
+        painter.setPen(QPen(QColor("#37474f")))
+        readout_rect = QRectF(8.0, ruler_y + 5.0, self.width() - 16.0, 27.0)
+        readout_font = painter.font()
+        readout_width = QFontMetricsF(readout_font).horizontalAdvance(readout)
+        if readout_width > readout_rect.width() and readout_font.pointSizeF() > 0.0:
+            readout_font.setPointSizeF(
+                max(
+                    7.0,
+                    readout_font.pointSizeF() * readout_rect.width() / readout_width,
+                )
+            )
+            painter.setFont(readout_font)
+        painter.drawText(
+            readout_rect,
+            Qt.AlignmentFlag.AlignCenter,
+            readout,
+        )
+        painter.end()
+
+
 def calculate_arrow_properties(
     material_key: str,
     length_cm: float,
@@ -78,6 +386,9 @@ def calculate_arrow_properties(
     wall_thickness_mm: float | None,
     point_weight_grains: float,
     fletch_key: str,
+    fletching_length_in: float | None = None,
+    fletching_height_in: float | None = None,
+    helical_angle_deg: float = 0.0,
 ) -> dict:
     """
     Calculate total arrow weight (shaft + point + fletching) and aerodynamic
@@ -104,7 +415,21 @@ def calculate_arrow_properties(
     shaft_mass_g = density * volume_m3 * 1000.0
     shaft_mass_grains = shaft_mass_g * GRAINS_PER_GRAM
 
-    fletch_mass_grains = fletch["weight_grains"]
+    fletch_length_in = (
+        fletch["length_in"]
+        if fletching_length_in is None
+        else fletching_length_in
+    )
+    fletch_height_in = (
+        fletch["height_in"]
+        if fletching_height_in is None
+        else fletching_height_in
+    )
+    fletch_area_ratio = (
+        fletch_length_in * fletch_height_in
+        / (fletch["length_in"] * fletch["height_in"])
+    )
+    fletch_mass_grains = fletch["weight_grains"] * fletch_area_ratio
     total_mass_grains = shaft_mass_grains + point_weight_grains + fletch_mass_grains
     total_mass_g = total_mass_grains / GRAINS_PER_GRAM
     total_mass_kg = total_mass_g / 1000.0
@@ -122,7 +447,15 @@ def calculate_arrow_properties(
 
     # תרומת הסנפירים (ליניארית לגודל הסנפירים, מנורמלת יחסית לקוטר סטנדרטי של 8 מ"מ)
     diameter_scale = (8.0 / outer_diameter_mm) ** 2
-    cd_fletching = fletch["base_fletch_cd"] * diameter_scale
+    helix_drag_factor = math.sqrt(
+        1.0 + math.tan(math.radians(helical_angle_deg)) ** 2
+    )
+    cd_fletching = (
+        fletch["base_fletch_cd"]
+        * diameter_scale
+        * fletch_area_ratio
+        * helix_drag_factor
+    )
 
     cd_total = cd_shaft_and_point + cd_fletching
 
@@ -130,22 +463,31 @@ def calculate_arrow_properties(
         "shaft_mass_g": shaft_mass_g,
         "shaft_mass_grains": shaft_mass_grains,
         "fletch_mass_grains": fletch_mass_grains,
+        "fletch_mass_grains": fletch_mass_grains,
         "total_mass_g": total_mass_g,
         "total_mass_grains": total_mass_grains,
         "total_mass_kg": total_mass_kg,
         "gpi": gpi,
         "frontal_area_m2": frontal_area_m2,
+        "fletch_cd": cd_fletching,
         "cd_total": cd_total,
     }
 
 
 class ArrowDimensionsWindow(QWidget):
-    def __init__(self, target_window=None):
+    def __init__(
+        self,
+        target_window=None,
+        temporary_mode=False,
+        on_temporary_arrow_updated=None,
+    ):
         super().__init__()
-        self.setWindowTitle("Arrow Dimensions, Fletching & Drag")
-        self.setMinimumWidth(400)
+        self.setWindowTitle("Arrow Builder & Bow-Arrow Matcher")
+        self.setMinimumSize(520, 620)
         self.target_window = None
         self.editing_locked = False
+        self.temporary_mode = temporary_mode
+        self.on_temporary_arrow_updated = on_temporary_arrow_updated
 
         # 1. בחירת חומר
         self.material_combo = QComboBox()
@@ -180,6 +522,18 @@ class ArrowDimensionsWindow(QWidget):
         for key, data in FLETCHING_SIZES.items():
             self.fletch_combo.addItem(data["label"], userData=key)
         self.fletch_combo.setCurrentIndex(2)  # ברירת מחדל: M
+        self.fletch_length_spin = QDoubleSpinBox()
+        self.fletch_length_spin.setRange(1.0, 8.0)
+        self.fletch_length_spin.setSingleStep(0.1)
+        self.fletch_length_spin.setSuffix(" in")
+        self.fletch_height_spin = QDoubleSpinBox()
+        self.fletch_height_spin.setRange(0.2, 2.0)
+        self.fletch_height_spin.setSingleStep(0.05)
+        self.fletch_height_spin.setSuffix(" in")
+        self.helical_angle_spin = QDoubleSpinBox()
+        self.helical_angle_spin.setRange(-15.0, 15.0)
+        self.helical_angle_spin.setSingleStep(0.5)
+        self.helical_angle_spin.setSuffix("°")
 
         # תוויות פלט
         self.structure_label = QLabel()
@@ -188,6 +542,10 @@ class ArrowDimensionsWindow(QWidget):
         self.gpi_label = QLabel()
         self.total_weight_label = QLabel()
         self.cd_label = QLabel()
+        self.foc_label = QLabel()
+        self.spine_label = QLabel()
+        self.spine_label.setWordWrap(True)
+        self.arrow_preview = ArrowPreviewCanvas()
 
         form = QFormLayout()
         form.addRow("Shaft Material:", self.material_combo)
@@ -197,21 +555,49 @@ class ArrowDimensionsWindow(QWidget):
         form.addRow("Wall Thickness:", self.wall_spin)
         form.addRow("Point Weight:", self.point_spin)
         form.addRow("Fletching Size:", self.fletch_combo)
+        form.addRow("Fletching Length:", self.fletch_length_spin)
+        form.addRow("Fletching Height:", self.fletch_height_spin)
+        form.addRow("Helical Angle:", self.helical_angle_spin)
         form.addRow("Fletching Specs:", self.fletch_dims_label)
         form.addRow("Shaft Mass:", self.shaft_weight_label)
         form.addRow("Shaft GPI:", self.gpi_label)
         form.addRow("Total Arrow Weight:", self.total_weight_label)
+        form.addRow("Front of Center (FOC):", self.foc_label)
         form.addRow("Drag Coefficient (Cd):", self.cd_label)
+        form.addRow("Spine:", self.spine_label)
 
         layout = QVBoxLayout()
+        layout.addWidget(self.arrow_preview)
         layout.addLayout(form)
+        self.matching_group = QGroupBox(
+            "Bow-Arrow Compatibility & Matching Analyzer"
+        )
+        matching_layout = QVBoxLayout()
+        self.gpp_match_label = QLabel()
+        self.gpp_match_label.setWordWrap(True)
+        self.spine_match_label = QLabel()
+        self.spine_match_label.setWordWrap(True)
+        matching_layout.addWidget(self.gpp_match_label)
+        matching_layout.addWidget(self.spine_match_label)
+        self.matching_group.setLayout(matching_layout)
+        layout.addWidget(self.matching_group)
         self.save_arrow_button = QPushButton("Save Arrow to Library...")
         self.save_arrow_button.clicked.connect(self._save_arrow_to_library)
+        self.save_arrow_button.setVisible(not temporary_mode)
         layout.addWidget(self.save_arrow_button)
+        self.use_temporary_arrow_button = QPushButton(
+            "Use Temporary Arrow & Return"
+        )
+        self.use_temporary_arrow_button.clicked.connect(
+            self._apply_temporary_arrow
+        )
+        self.use_temporary_arrow_button.setVisible(temporary_mode)
+        layout.addWidget(self.use_temporary_arrow_button)
         self.confirm_target_button = QPushButton(
             "Confirm Arrow & Open Target Shooting"
         )
         self.confirm_target_button.clicked.connect(self._open_target_shooting)
+        self.confirm_target_button.setVisible(not temporary_mode)
         layout.addWidget(self.confirm_target_button)
         self.setLayout(layout)
         self.set_target_window(target_window)
@@ -222,10 +608,14 @@ class ArrowDimensionsWindow(QWidget):
         self.od_spin.valueChanged.connect(self._on_od_changed)
         self.wall_spin.valueChanged.connect(self._update_calculations)
         self.point_spin.valueChanged.connect(self._update_calculations)
-        self.fletch_combo.currentIndexChanged.connect(self._update_calculations)
+        self.fletch_combo.currentIndexChanged.connect(self._on_fletch_changed)
+        self.fletch_length_spin.valueChanged.connect(self._update_calculations)
+        self.fletch_height_spin.valueChanged.connect(self._update_calculations)
+        self.helical_angle_spin.valueChanged.connect(self._update_calculations)
 
         # אתחול ראשוני
         self._on_material_changed(self.material_combo.currentText())
+        self._on_fletch_changed()
 
     def set_target_window(self, target_window):
         self.target_window = target_window
@@ -241,6 +631,9 @@ class ArrowDimensionsWindow(QWidget):
             self.od_spin,
             self.point_spin,
             self.fletch_combo,
+            self.fletch_length_spin,
+            self.fletch_height_spin,
+            self.helical_angle_spin,
         ):
             control.setEnabled(not locked)
 
@@ -261,11 +654,9 @@ class ArrowDimensionsWindow(QWidget):
             self.target_window.activateWindow()
 
     def _save_arrow_to_library(self):
-        state = self.get_current_arrow_state()
         material_key = self.material_combo.currentText()
         material = get_arrow_material(material_key)
         wall = None if material["structure"] == "Solid" else self.wall_spin.value()
-        fletch_key = self.fletch_combo.currentData()
         spine = calculate_static_spine(
             material_key=material_key,
             outer_diameter_mm=self.od_spin.value(),
@@ -281,36 +672,7 @@ class ArrowDimensionsWindow(QWidget):
         if not accepted or not name.strip():
             return
 
-        fletch = FLETCHING_SIZES[fletch_key]
-        arrow_record = {
-            "name": name.strip(),
-            "spine": spine,
-            "static_spine": spine,
-            "total_weight_g": state["total_mass_g"],
-            "total_weight_grains": state["total_mass_grains"],
-            "total_mass_g": state["total_mass_g"],
-            "total_mass_grains": state["total_mass_grains"],
-            "total_mass_kg": state["total_mass_kg"],
-            "point_weight_grains": self.point_spin.value(),
-            "shaft_length_cm": self.length_spin.value(),
-            "length_cm": self.length_spin.value(),
-            "shaft_diameter_mm": self.od_spin.value(),
-            "outer_diameter_mm": self.od_spin.value(),
-            "material_key": material_key,
-            "wall_thickness_mm": wall,
-            "fletching_type": fletch_key,
-            "fletch_key": fletch_key,
-            "fletching_label": fletch["label"],
-            "fletching_length_in": fletch["length_in"],
-            "fletching_height_in": fletch["height_in"],
-            "fletching_weight_grains": fletch["weight_grains"],
-            "fletch_cd": fletch["base_fletch_cd"],
-            "cd_total": state["cd_total"],
-            "frontal_area_m2": state["frontal_area_m2"],
-            "shaft_mass_g": state["shaft_mass_g"],
-            "shaft_mass_grains": state["shaft_mass_grains"],
-            "gpi": state["gpi"],
-        }
+        arrow_record = self.get_current_arrow_record(name.strip())
 
         existing = []
         if SAVED_ARROWS_FILE.exists():
@@ -387,6 +749,12 @@ class ArrowDimensionsWindow(QWidget):
 
         self._update_calculations()
 
+    def _on_fletch_changed(self, *_):
+        fletch = FLETCHING_SIZES[self.fletch_combo.currentData()]
+        self.fletch_length_spin.setValue(fletch["length_in"])
+        self.fletch_height_spin.setValue(fletch["height_in"])
+        self._update_calculations()
+
     def _on_od_changed(self, new_od: float):
         material_key = self.material_combo.currentText()
         material = get_arrow_material(material_key)
@@ -405,8 +773,6 @@ class ArrowDimensionsWindow(QWidget):
         material_key = self.material_combo.currentText()
         material = get_arrow_material(material_key)
         wall = None if material["structure"] == "Solid" else self.wall_spin.value()
-        fletch_key = self.fletch_combo.currentData()
-        fletch = FLETCHING_SIZES[fletch_key]
 
         res = calculate_arrow_properties(
             material_key=material_key,
@@ -414,12 +780,17 @@ class ArrowDimensionsWindow(QWidget):
             outer_diameter_mm=self.od_spin.value(),
             wall_thickness_mm=wall,
             point_weight_grains=self.point_spin.value(),
-            fletch_key=fletch_key,
+            fletch_key=self.fletch_combo.currentData(),
+            fletching_length_in=self.fletch_length_spin.value(),
+            fletching_height_in=self.fletch_height_spin.value(),
+            helical_angle_deg=self.helical_angle_spin.value(),
         )
 
         self.structure_label.setText(material["structure"])
         self.fletch_dims_label.setText(
-            f'{fletch["length_in"]}" L × {fletch["height_in"]}" H  ({fletch["weight_grains"]} gr)'
+            f'{self.fletch_length_spin.value():.1f}" L × '
+            f'{self.fletch_height_spin.value():.2f}" H  '
+            f'({res["fletch_mass_grains"]:.1f} gr)'
         )
         self.shaft_weight_label.setText(
             f"{res['shaft_mass_g']:.2f} g  ({res['shaft_mass_grains']:.1f} gr)"
@@ -428,9 +799,84 @@ class ArrowDimensionsWindow(QWidget):
         self.total_weight_label.setText(
             f"<b>{res['total_mass_g']:.2f} g  ({res['total_mass_grains']:.1f} gr)</b>"
         )
+        self.foc_label.setText(f"{self._calculate_foc_percent(res):.1f}%")
         self.cd_label.setText(
             f"<b>{res['cd_total']:.2f}</b>  (A_ref = {res['frontal_area_m2']*1e6:.1f} mm²)"
         )
+        spine_result, dynamic_spine = self._update_matching_analyzer(res)
+        self.spine_label.setText(
+            f"Static: {spine_result['static_spine']:.0f} | "
+            f"Dynamic: {dynamic_spine:.0f} "
+            f"(EI = {spine_result['ei_nm2']:.3f} N·m²)"
+        )
+        self.arrow_preview.set_arrow(
+            shaft_length_cm=self.length_spin.value(),
+            shaft_diameter_mm=self.od_spin.value(),
+            fletching_length_cm=self.fletch_length_spin.value() * 2.54,
+            fletching_height_mm=self.fletch_height_spin.value() * 25.4,
+            point_weight_grains=self.point_spin.value(),
+            material_key=material_key,
+            fletching_type=self.fletch_combo.currentData(),
+            static_spine=spine_result["static_spine"],
+            foc_percent=self._calculate_foc_percent(res),
+        )
+
+    def _calculate_foc_percent(self, state):
+        length_in = self.length_spin.value() / 2.54
+        point_grains = self.point_spin.value()
+        shaft_grains = state["shaft_mass_grains"]
+        fletch_grains = state["fletch_mass_grains"]
+        total_grains = state["total_mass_grains"]
+        balance_from_nock_in = (
+            shaft_grains * (length_in / 2.0)
+            + point_grains * length_in
+            + fletch_grains * (self.fletch_length_spin.value() / 2.0)
+        ) / total_grains
+        return (balance_from_nock_in - length_in / 2.0) / length_in * 100.0
+
+    def _update_matching_analyzer(self, state):
+        total_grains = state["total_mass_grains"]
+        minimum_lbs = total_grains / 13.0
+        maximum_lbs = total_grains / 8.0
+        self.gpp_match_label.setText(
+            "Safe & Efficient Bow Weight (8–13 gr/lb): "
+            f"{minimum_lbs:.1f} – {maximum_lbs:.1f} lbs"
+        )
+
+        material_key = self.material_combo.currentText()
+        material = get_arrow_material(material_key)
+        wall = None if material["structure"] == "Solid" else self.wall_spin.value()
+        spine = calculate_static_spine(
+            material_key=material_key,
+            outer_diameter_mm=self.od_spin.value(),
+            wall_thickness_mm=wall,
+        )
+        length_in = self.length_spin.value() / 2.54
+        base_dynamic_spine = (
+            spine["static_spine"]
+            + (length_in - 28.0) * 25.0
+            + ((self.point_spin.value() - 125.0) / 25.0) * 15.0
+        )
+        # Advisory draw-length adjustment includes overhang, point mass,
+        # and the computed fletch drag.
+        draw_center = (
+            28.0
+            + 0.25 * max(0.0, length_in - 28.0)
+            - 0.004 * (self.point_spin.value() - 125.0)
+            + 0.4 * (state["fletch_cd"] - 1.0)
+        )
+        draw_max = max(18.0, min(36.0, length_in - 0.5))
+        draw_center = max(16.0, min(draw_max, draw_center))
+        draw_min = max(16.0, draw_center - 1.0)
+        draw_max = max(draw_min, min(draw_max, draw_center + 1.0))
+        dynamic_spine = base_dynamic_spine * (draw_center / 28.0)
+        matched_lbs = 22500.0 / max(1.0, dynamic_spine)
+        self.spine_match_label.setText(
+            f"Best Matched Bow Weight for Spine: {matched_lbs:.1f} lbs | "
+            f'Optimal Draw Length: {draw_min:.1f}" – {draw_max:.1f}" '
+            f"(arrow overhang, point weight & fletching stabilization included)"
+        )
+        return spine, dynamic_spine
 
     def get_current_arrow_state(self) -> dict:
         """Return current arrow parameters so other windows (Flight/Target) can read them."""
@@ -444,4 +890,80 @@ class ArrowDimensionsWindow(QWidget):
             wall_thickness_mm=wall,
             point_weight_grains=self.point_spin.value(),
             fletch_key=self.fletch_combo.currentData(),
+            fletching_length_in=self.fletch_length_spin.value(),
+            fletching_height_in=self.fletch_height_spin.value(),
+            helical_angle_deg=self.helical_angle_spin.value(),
         )
+
+    def get_current_arrow_record(self, name="Temporary Arrow") -> dict:
+        state = self.get_current_arrow_state()
+        material_key = self.material_combo.currentText()
+        material = get_arrow_material(material_key)
+        wall = None if material["structure"] == "Solid" else self.wall_spin.value()
+        fletch_key = self.fletch_combo.currentData()
+        fletch = FLETCHING_SIZES[fletch_key]
+        spine = calculate_static_spine(
+            material_key=material_key,
+            outer_diameter_mm=self.od_spin.value(),
+            wall_thickness_mm=wall,
+        )["static_spine"]
+        return {
+            "name": name,
+            "spine": spine,
+            "static_spine": spine,
+            "total_weight_g": state["total_mass_g"],
+            "total_weight_grains": state["total_mass_grains"],
+            "total_mass_g": state["total_mass_g"],
+            "total_mass_grains": state["total_mass_grains"],
+            "total_mass_kg": state["total_mass_kg"],
+            "point_weight_grains": self.point_spin.value(),
+            "shaft_length_cm": self.length_spin.value(),
+            "length_cm": self.length_spin.value(),
+            "shaft_diameter_mm": self.od_spin.value(),
+            "outer_diameter_mm": self.od_spin.value(),
+            "material_key": material_key,
+            "wall_thickness_mm": wall,
+            "fletching_type": fletch_key,
+            "fletch_key": fletch_key,
+            "fletching_label": fletch["label"],
+            "fletching_length_in": self.fletch_length_spin.value(),
+            "fletching_height_in": self.fletch_height_spin.value(),
+            "fletching_helix_angle_deg": self.helical_angle_spin.value(),
+            "fletching_weight_grains": state["fletch_mass_grains"],
+            "fletch_cd": state["fletch_cd"],
+            "cd_total": state["cd_total"],
+            "frontal_area_m2": state["frontal_area_m2"],
+            "shaft_mass_g": state["shaft_mass_g"],
+            "shaft_mass_grains": state["shaft_mass_grains"],
+            "gpi": state["gpi"],
+            "foc_percent": self._calculate_foc_percent(state),
+        }
+
+    def load_arrow_record(self, record):
+        self.material_combo.setCurrentText(record["material_key"])
+        self.length_spin.setValue(float(record.get("shaft_length_cm", record["length_cm"])))
+        self.od_spin.setValue(float(record.get("shaft_diameter_mm", record["outer_diameter_mm"])))
+        if record.get("wall_thickness_mm") is not None:
+            self.wall_spin.setValue(float(record["wall_thickness_mm"]))
+        self.point_spin.setValue(float(record["point_weight_grains"]))
+        fletch_key = record.get("fletching_type", record.get("fletch_key", "M"))
+        index = self.fletch_combo.findData(fletch_key)
+        if index >= 0:
+            self.fletch_combo.setCurrentIndex(index)
+        self.fletch_length_spin.setValue(
+            float(record.get("fletching_length_in", FLETCHING_SIZES[fletch_key]["length_in"]))
+        )
+        self.fletch_height_spin.setValue(
+            float(record.get("fletching_height_in", FLETCHING_SIZES[fletch_key]["height_in"]))
+        )
+        self.helical_angle_spin.setValue(
+            float(record.get("fletching_helix_angle_deg", 0.0))
+        )
+
+    def _apply_temporary_arrow(self):
+        if self.on_temporary_arrow_updated is None:
+            return
+        self.on_temporary_arrow_updated(
+            self.get_current_arrow_record("Temporary Arrow")
+        )
+        self.hide()

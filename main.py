@@ -1,13 +1,6 @@
 import sys
 
-from PySide6.QtWidgets import (
-    QApplication,
-    QGroupBox,
-    QMainWindow,
-    QPushButton,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QApplication, QMainWindow, QPushButton, QVBoxLayout, QWidget
 
 from arrow_dimensions import ArrowDimensionsWindow
 from bow_geometry import BowGeometryWindow
@@ -35,59 +28,33 @@ class MainWindow(QMainWindow):
         self.arrow_window.set_target_window(self.target_window)
         self.bow_tillering_window.set_target_window(self.target_window)
 
-        geometry_button = QPushButton("Bow Geometry & Cross-Section")
+        geometry_button = QPushButton("1. Bow Builder & Tuning")
         geometry_button.clicked.connect(self.bow_geometry_window.show)
 
-        tillering_button = QPushButton("Bow Tillering & Stress Tree")
-        tillering_button.clicked.connect(self._open_bow_tillering)
-
-        save_bow_button = QPushButton("Save Bow to Library...")
-        save_bow_button.clicked.connect(self._save_bow_to_library)
-
-        bowyer_group = QGroupBox("Bowyer Workshop")
-        bowyer_layout = QVBoxLayout()
-        bowyer_layout.addWidget(geometry_button)
-        bowyer_layout.addWidget(tillering_button)
-        bowyer_layout.addWidget(save_bow_button)
-        bowyer_group.setLayout(bowyer_layout)
-
-        arrow_button = QPushButton("Arrow Builder & Spine Library")
+        arrow_button = QPushButton("2. Arrow Builder & Bow-Arrow Matcher")
         arrow_button.clicked.connect(self.arrow_window.show)
-        fletcher_group = QGroupBox("Fletcher Workshop")
-        fletcher_layout = QVBoxLayout()
-        fletcher_layout.addWidget(arrow_button)
-        fletcher_group.setLayout(fletcher_layout)
 
-        flight_button = QPushButton("Flight Archery")
-        flight_button.clicked.connect(self.flight_window.show)
-
-        target_button = QPushButton("Target & Shooting Simulator")
+        target_button = QPushButton("3. Shooting Range")
         target_button.clicked.connect(self._open_target_window)
-        shooting_group = QGroupBox("Shooting Range")
-        shooting_layout = QVBoxLayout()
-        shooting_layout.addWidget(target_button)
-        shooting_layout.addWidget(flight_button)
-        shooting_group.setLayout(shooting_layout)
+
+        flight_button = QPushButton("Flight Archery (optional)")
+        flight_button.clicked.connect(self.flight_window.show)
+        flight_button.setFlat(True)
+        flight_button.setStyleSheet(
+            "QPushButton { color: #1565c0; text-align: left; padding: 4px; }"
+        )
 
         layout = QVBoxLayout()
-        layout.addWidget(bowyer_group)
-        layout.addWidget(fletcher_group)
-        layout.addWidget(shooting_group)
+        layout.addWidget(geometry_button)
+        layout.addWidget(arrow_button)
+        layout.addWidget(target_button)
+        layout.addWidget(flight_button)
         layout.addStretch()
 
         central_widget = QWidget()
         central_widget.setLayout(layout)
         self.setCentralWidget(central_widget)
-
-    def _open_bow_tillering(self):
-        self.bow_tillering_window.recalculate_all()
-        self.bow_tillering_window.show()
-        self.bow_tillering_window.raise_()
-        self.bow_tillering_window.activateWindow()
-
-    def _save_bow_to_library(self):
-        self._open_bow_tillering()
-        self.bow_tillering_window._save_bow_design()
+        self.setMinimumSize(420, 300)
 
     def _open_target_window(self):
         self.target_window.reload_gear_libraries()

@@ -10,16 +10,26 @@ import json
 import math
 from pathlib import Path
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+)
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
+    QListWidget,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -443,6 +453,7 @@ def build_bow_from_10cm_stations(
         "style_key": style_key,
         "section_type": section_type,
         "material_key": material_key,
+        "material_colors": mat["colors"],
         "backing_key": backing_key,
         "belly_key": belly_key,
         "off_center_mm": effective_off_center_mm,
@@ -461,105 +472,219 @@ def build_bow_from_10cm_stations(
     }
 
 
-class UnstrungSidePreviewCanvas(QWidget):
-    """Side-view preview of the unstrung full bow (back line + thickness envelope)."""
+class SideAndFrontProfileCanvas(QWidget):
+    """Side thickness and front-face width profiles for a symmetric bow."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(260, 420)
+        self.setMinimumSize(300, 380)
         self._bow_model = None
 
     def set_bow_model(self, bow_model: dict):
         self._bow_model = bow_model
         self.update()
 
+    @staticmethod
+    def _color(colors, key, fallback):
+        return QColor(colors.get(key, fallback))
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setClipRect(event.rect())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.fillRect(self.rect(), QColor("#f8f9fa"))
-
         if not self._bow_model:
             painter.end()
             return
 
-        stations = self._bow_model["stations"]
-        half_len = self._bow_model["half_length_m"]
-        max_y = max(0.25, self._bow_model["unstrung_tip_y_m"] * 1.35)
-
-        margin_x = 34.0
-        margin_y = 28.0
-        avail_w = self.width() - 2.0 * margin_x
-        avail_h = self.height() - 2.0 * margin_y
-
-        # קנה מידה אחיד 1:1 בין גובה הקשת לעומק הרפלקס
-        scale = min(avail_w / (max_y + 0.12), avail_h / (2.0 * half_len))
-        center_y_px = self.height() / 2.0
-        back_ref_x_px = margin_x + 28.0
-
-        # קו ייחוס אנכי לגב הישר (0 reflex)
-        painter.setPen(QPen(QColor("#cfd8dc"), 1.0, Qt.PenStyle.DashLine))
-        painter.drawLine(
-            QPointF(back_ref_x_px, center_y_px - half_len * scale),
-            QPointF(back_ref_x_px, center_y_px + half_len * scale),
+        model = self._bow_model
+        stations = model["stations"]
+        half_len = model["half_length_m"]
+        colors = model.get("material_colors", {})
+        back_color = self._color(colors, "back_hex", "#b88856")
+        belly_color = self._color(colors, "belly_hex", "#a97849")
+        two_tone = bool(colors.get("two_tone", False))
+        backing_key = model.get("backing_key", "")
+        belly_key = model.get("belly_key", "")
+        back_overlay = {
+            "Rawhide Backing": QColor("#b78c67"),
+            "Sinew Backing": QColor("#ead9b8"),
+        }.get(backing_key)
+        horn_overlay = (
+            QColor("#262629") if "horn" in belly_key.lower() else None
         )
 
-        # בניית פוליגון סימטרי של חצי עליון ותחתון (גב + בטן)
+        split_x = self.width() / 2.0
+        painter.setPen(QPen(QColor("#cfd8dc"), 1.0))
+        painter.drawLine(QPointF(split_x, 22.0), QPointF(split_x, self.height() - 8.0))
+        painter.setPen(QPen(QColor("#37474f")))
+        painter.drawText(
+            QRectF(4.0, 2.0, split_x - 8.0, 20.0),
+            Qt.AlignmentFlag.AlignCenter,
+            "Side Profile",
+        )
+        painter.drawText(
+            QRectF(split_x + 4.0, 2.0, split_x - 8.0, 20.0),
+            Qt.AlignmentFlag.AlignCenter,
+            "Front / Face",
+        )
+
+        side_left = 8.0
+        side_width = split_x - 16.0
+        center_y = self.height() / 2.0 + 8.0
+        side_depth = max(
+            0.06,
+            max(abs(st["y0_m"]) + st["thickness_m"] for st in stations),
+        )
+        side_scale = min(
+            (self.height() - 58.0) / (2.0 * half_len),
+            (side_width - 22.0) / side_depth,
+        )
+        back_ref_x = side_left + side_width * 0.46
+
         upper_back = []
         upper_belly = []
         lower_back = []
         lower_belly = []
-
         for st in stations:
             x0 = st["x0_m"]
             y0 = st["y0_m"]
-            th = st["theta0_rad"]
-            t = st["thickness_m"]
+            nx = math.sin(st["theta0_rad"])
+            ny = -math.cos(st["theta0_rad"])
+            bx = back_ref_x + y0 * side_scale
+            vx = back_ref_x + (y0 + st["thickness_m"] * ny) * side_scale
+            upper_back.append(QPointF(bx, center_y - x0 * side_scale))
+            upper_belly.append(
+                QPointF(vx, center_y - (x0 + st["thickness_m"] * nx) * side_scale)
+            )
+            lower_back.append(QPointF(bx, center_y + x0 * side_scale))
+            lower_belly.append(
+                QPointF(vx, center_y + (x0 + st["thickness_m"] * nx) * side_scale)
+            )
 
-            # נורמל פנימה לכיוון הבטן (-y בכיוון הקשת הישרה)
-            nx = math.sin(th)
-            ny = -math.cos(th)
-
-            bx_u = back_ref_x_px + y0 * scale
-            by_u = center_y_px - x0 * scale
-            vx_u = back_ref_x_px + (y0 + t * ny) * scale
-            vy_u = center_y_px - (x0 + t * nx) * scale
-
-            bx_l = bx_u
-            by_l = center_y_px + x0 * scale
-            vx_l = vx_u
-            vy_l = center_y_px + (x0 + t * nx) * scale
-
-            upper_back.append(QPointF(bx_u, by_u))
-            upper_belly.append(QPointF(vx_u, vy_u))
-            lower_back.append(QPointF(bx_l, by_l))
-            lower_belly.append(QPointF(vx_l, vy_l))
-
-        poly_points = (
+        body_points = (
             list(reversed(upper_back))
             + lower_back
             + list(reversed(lower_belly))
             + upper_belly
         )
+        painter.setPen(QPen(QColor("#5d4037"), 1.0))
+        painter.setBrush(QBrush(belly_color))
+        painter.drawPolygon(QPolygonF(body_points))
 
-        painter.setPen(QPen(QColor("#5d4037"), 1.5))
-        painter.setBrush(QBrush(QColor("#d7ccc8")))
-        painter.drawPolygon(QPolygonF(poly_points))
+        if two_tone:
+            upper_boundary = [
+                QPointF(
+                    back.x() + 0.30 * (belly.x() - back.x()),
+                    back.y() + 0.30 * (belly.y() - back.y()),
+                )
+                for back, belly in zip(upper_back, upper_belly)
+            ]
+            lower_boundary = [
+                QPointF(
+                    back.x() + 0.30 * (belly.x() - back.x()),
+                    back.y() + 0.30 * (belly.y() - back.y()),
+                )
+                for back, belly in zip(lower_back, lower_belly)
+            ]
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(back_color))
+            painter.drawPolygon(
+                QPolygonF(
+                    list(reversed(upper_back))
+                    + lower_back
+                    + list(reversed(lower_boundary))
+                    + upper_boundary
+                )
+            )
 
-        # הדגשת קו הגב בצבע בולט
-        painter.setPen(QPen(QColor("#1565c0"), 2.2))
-        for pts_list in (upper_back, lower_back):
-            for k in range(len(pts_list) - 1):
-                painter.drawLine(pts_list[k], pts_list[k + 1])
+        if back_overlay is not None:
+            painter.setPen(QPen(back_overlay, 3.0))
+            for back_points in (upper_back, lower_back):
+                for index in range(len(back_points) - 1):
+                    painter.drawLine(back_points[index], back_points[index + 1])
 
-        # תווית כיוון ("← Target / Back")
-        painter.setPen(QPen(QColor("#37474f")))
-        painter.drawText(
-            QRectF(8.0, 6.0, self.width() - 16.0, 20.0),
-            Qt.AlignmentFlag.AlignCenter,
-            "Unstrung Side Profile (Back Reference →)",
+        if horn_overlay is not None:
+            painter.setPen(QPen(horn_overlay, 3.0))
+            for belly_points in (upper_belly, lower_belly):
+                for index in range(len(belly_points) - 1):
+                    if stations[index].get("has_horn", False):
+                        painter.drawLine(
+                            belly_points[index], belly_points[index + 1]
+                        )
+
+        face_left = split_x + 8.0
+        face_width = self.width() - face_left - 8.0
+        max_width = max(st["width_m"] for st in stations)
+        face_scale = min(
+            (self.height() - 58.0) / (2.0 * half_len),
+            (face_width - 20.0) / max_width,
         )
+        face_center_x = face_left + face_width / 2.0
+        face_center_y = center_y
+        upper_right = [
+            QPointF(
+                face_center_x + st["width_m"] * face_scale / 2.0,
+                face_center_y - st["x0_m"] * face_scale,
+            )
+            for st in stations
+        ]
+        upper_left = [
+            QPointF(
+                face_center_x - st["width_m"] * face_scale / 2.0,
+                face_center_y - st["x0_m"] * face_scale,
+            )
+            for st in stations
+        ]
+        lower_right = [
+            QPointF(
+                face_center_x + st["width_m"] * face_scale / 2.0,
+                face_center_y + st["x0_m"] * face_scale,
+            )
+            for st in stations
+        ]
+        lower_left = [
+            QPointF(
+                face_center_x - st["width_m"] * face_scale / 2.0,
+                face_center_y + st["x0_m"] * face_scale,
+            )
+            for st in stations
+        ]
+        face_path = QPainterPath()
+        face_outline = (
+            list(reversed(upper_right))
+            + lower_right
+            + list(reversed(lower_left))
+            + upper_left
+        )
+        face_path.addPolygon(QPolygonF(face_outline))
+        face_path.closeSubpath()
+        grain = QLinearGradient(face_left, 0.0, face_left + face_width, 0.0)
+        grain.setColorAt(0.0, back_color.lighter(108))
+        grain.setColorAt(0.5, back_color)
+        grain.setColorAt(1.0, back_color.darker(108))
+        painter.setPen(QPen(QColor("#5d4037"), 1.0))
+        painter.setBrush(QBrush(grain))
+        painter.drawPath(face_path)
+        painter.save()
+        painter.setClipPath(face_path)
+        painter.setPen(QPen(QColor(90, 62, 35, 38), 0.7))
+        for offset in (-0.25, 0.0, 0.25):
+            x_grain = face_center_x + offset * face_width
+            painter.drawLine(
+                QPointF(x_grain, 28.0),
+                QPointF(x_grain + 5.0, self.height() - 24.0),
+            )
+        if back_overlay is not None:
+            tint = QColor(back_overlay)
+            tint.setAlpha(36)
+            painter.fillPath(face_path, QBrush(tint))
+        painter.restore()
+
         painter.end()
+
+
+UnstrungSidePreviewCanvas = SideAndFrontProfileCanvas
 
 
 class CrossSectionDiagramCanvas(QWidget):
@@ -569,9 +694,22 @@ class CrossSectionDiagramCanvas(QWidget):
         super().__init__(parent)
         self.setMinimumSize(260, 195)
         self._section_type = "Filleted Rectangle (Flatbow/Recurve)"
+        self._material_colors = {
+            "two_tone": False,
+            "back_hex": "#b88856",
+            "belly_hex": "#a97849",
+        }
+        self._backing_key = ""
+        self._belly_key = ""
 
     def set_section_type(self, section_type: str):
         self._section_type = section_type
+        self.update()
+
+    def set_material_colors(self, colors, backing_key="", belly_key=""):
+        self._material_colors = dict(colors)
+        self._backing_key = backing_key
+        self._belly_key = belly_key
         self.update()
 
     def paintEvent(self, event):
@@ -611,8 +749,16 @@ class CrossSectionDiagramCanvas(QWidget):
         else:
             y_na = top + shape_height * section["c_back_m"] / (thickness_mm / 1000.0)
 
+        belly_color = QColor(self._material_colors["belly_hex"])
+        back_color = QColor(self._material_colors["back_hex"])
         painter.setPen(QPen(QColor("#5d4037"), 1.7))
-        painter.setBrush(QBrush(QColor("#d7ccc8")))
+        if self._material_colors.get("two_tone", False):
+            painter.setBrush(QBrush(belly_color))
+        else:
+            wood_gradient = QLinearGradient(0.0, top, 0.0, bottom)
+            wood_gradient.setColorAt(0.0, back_color)
+            wood_gradient.setColorAt(1.0, belly_color)
+            painter.setBrush(QBrush(wood_gradient))
 
         if self._section_type == "Stadium (Plains Elliptical-Flat)":
             radius = shape_height / 2.0
@@ -656,9 +802,6 @@ class CrossSectionDiagramCanvas(QWidget):
             )
             path.closeSubpath()
             painter.drawPath(path)
-            painter.setPen(QPen(QColor("#8d7b73"), 0.8, Qt.PenStyle.DotLine))
-            painter.drawLine(QPointF(left_tangent, top), QPointF(left_tangent, bottom))
-            painter.drawLine(QPointF(right_tangent, top), QPointF(right_tangent, bottom))
         elif self._section_type == "D-Section (Longbow)":
             radius = shape_width / 2.0
             belly_start_y = bottom - radius
@@ -680,16 +823,53 @@ class CrossSectionDiagramCanvas(QWidget):
             path.quadTo(left, top, left + corner, top)
             path.closeSubpath()
             painter.drawPath(path)
-            painter.setPen(QPen(QColor("#8d7b73"), 0.8, Qt.PenStyle.DotLine))
-            painter.drawLine(
-                QPointF(left, belly_start_y),
-                QPointF(right, belly_start_y),
-            )
         else:
             fillet_radius = scale * 0.001
             path = QPainterPath()
             path.addRoundedRect(rect, fillet_radius, fillet_radius)
             painter.drawPath(path)
+
+        painter.save()
+        painter.setClipPath(path)
+        if self._material_colors.get("two_tone", False):
+            back_height = shape_height * 0.30
+            painter.fillRect(
+                QRectF(left, top, shape_width, back_height),
+                QBrush(back_color),
+            )
+            painter.setPen(QPen(QColor("#9c8060"), 1.0))
+            painter.drawLine(
+                QPointF(left, top + back_height),
+                QPointF(right, top + back_height),
+            )
+        if "horn" in self._belly_key.lower():
+            painter.fillRect(
+                QRectF(left, bottom - shape_height * 0.13, shape_width, shape_height * 0.13),
+                QBrush(QColor("#262629")),
+            )
+        backing_color = {
+            "Rawhide Backing": QColor("#b78c67"),
+            "Sinew Backing": QColor("#ead9b8"),
+        }.get(self._backing_key)
+        if backing_color is not None:
+            painter.fillRect(
+                QRectF(left, top, shape_width, shape_height * 0.08),
+                QBrush(backing_color),
+            )
+        painter.restore()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#5d4037"), 1.7))
+        painter.drawPath(path)
+        if self._section_type == "Stadium (Plains Elliptical-Flat)":
+            painter.setPen(QPen(QColor("#8d7b73"), 0.8, Qt.PenStyle.DotLine))
+            painter.drawLine(QPointF(left + shape_height / 2.0, top), QPointF(left + shape_height / 2.0, bottom))
+            painter.drawLine(QPointF(right - shape_height / 2.0, top), QPointF(right - shape_height / 2.0, bottom))
+        elif self._section_type == "D-Section (Longbow)":
+            painter.setPen(QPen(QColor("#8d7b73"), 0.8, Qt.PenStyle.DotLine))
+            painter.drawLine(
+                QPointF(left, bottom - shape_width / 2.0),
+                QPointF(right, bottom - shape_width / 2.0),
+            )
 
         painter.setPen(QPen(QColor("#1565c0"), 1.4, Qt.PenStyle.DashLine))
         painter.drawLine(QPointF(left, y_na), QPointF(right, y_na))
@@ -812,12 +992,194 @@ class CrossSectionDiagramCanvas(QWidget):
         painter.end()
 
 
+class _SavedBowStretchCanvas(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(250, 140)
+        self._model = None
+        self._xs = []
+        self._ys = []
+        self._draw_y_m = 0.0
+
+    def set_shape(self, model, xs, ys, draw_y_m):
+        self._model = model
+        self._xs = xs
+        self._ys = ys
+        self._draw_y_m = draw_y_m
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setClipRect(event.rect())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#f8f9fa"))
+        if not self._model or not self._xs or not self._ys:
+            painter.setPen(QPen(QColor("#546e7a")))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Select a saved bow")
+            painter.end()
+            return
+
+        model = self._model
+        stations = model["stations"]
+        half_len = model["half_length_m"]
+        colors = model.get("material_colors", {})
+        back_color = QColor(colors.get("back_hex", "#b88856"))
+        belly_color = QColor(colors.get("belly_hex", "#a97849"))
+        backing = model.get("backing_key", "")
+        belly = model.get("belly_key", "")
+        back_overlay = {
+            "Rawhide Backing": QColor("#b78c67"),
+            "Sinew Backing": QColor("#ead9b8"),
+        }.get(backing, back_color)
+        horn_color = QColor("#262629") if "horn" in belly.lower() else belly_color
+
+        margin_top = 24.0
+        margin_bottom = 8.0
+        scale = min(
+            (self.height() - margin_top - margin_bottom) / (2.0 * half_len),
+            (self.width() - 34.0) / max(0.7, self._draw_y_m + 0.25),
+        )
+        center_x = self.width() * 0.36
+        center_y = self.height() / 2.0 + 5.0
+        upper_points = []
+        lower_points = []
+        for x_m, y_m in zip(self._xs, self._ys):
+            upper_points.append(
+                QPointF(center_x + y_m * scale, center_y - x_m * scale)
+            )
+            lower_points.append(
+                QPointF(center_x + y_m * scale, center_y + x_m * scale)
+            )
+
+        painter.setPen(QPen(QColor("#cfd8dc"), 1.0, Qt.PenStyle.DashLine))
+        painter.drawLine(
+            QPointF(center_x, margin_top),
+            QPointF(center_x, self.height() - margin_bottom),
+        )
+        for points in (upper_points, lower_points):
+            for index in range(len(points) - 1):
+                station = stations[min(index, len(stations) - 1)]
+                wood_width = max(3.0, station["thickness_m"] * scale * 2.0)
+                painter.setPen(QPen(belly_color, wood_width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawLine(points[index], points[index + 1])
+                if colors.get("two_tone", False):
+                    painter.setPen(QPen(back_color, max(1.5, wood_width * 0.28)))
+                    painter.drawLine(points[index], points[index + 1])
+                if backing != "None (Self-Bow)":
+                    painter.setPen(QPen(back_overlay, max(1.5, wood_width * 0.18)))
+                    painter.drawLine(points[index], points[index + 1])
+                if station.get("has_horn", False):
+                    painter.setPen(QPen(horn_color, max(1.5, wood_width * 0.2)))
+                    painter.drawLine(points[index], points[index + 1])
+
+        tip_x = self._xs[-1]
+        tip_y = self._ys[-1]
+        upper_tip = QPointF(center_x + tip_y * scale, center_y - tip_x * scale)
+        lower_tip = QPointF(center_x + tip_y * scale, center_y + tip_x * scale)
+        nock = QPointF(center_x + self._draw_y_m * scale, center_y)
+        painter.setPen(QPen(QColor("#4e342e"), 1.6))
+        painter.drawLine(upper_tip, nock)
+        painter.drawLine(nock, lower_tip)
+
+        grip_half = max(8.0, model.get("riser_length_cm", 0.0) / 200.0 * scale)
+        grip_width = max(7.0, stations[0]["thickness_m"] * scale * 1.5)
+        grip_rect = QRectF(
+            center_x - grip_width / 2.0,
+            center_y - grip_half,
+            grip_width,
+            2.0 * grip_half,
+        )
+        painter.setPen(QPen(QColor("#5d4037"), 1.0))
+        painter.setBrush(QBrush(belly_color))
+        painter.drawRoundedRect(grip_rect, 3.0, 3.0)
+        painter.end()
+
+
+class SavedBowStretchPreview(QWidget):
+    """Full-draw preview for a saved bow record."""
+
+    def __init__(self, bow_record=None, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(300)
+        self._bow_record = None
+        self._bow_model = None
+        self._full_draw_state = None
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        self.canvas = _SavedBowStretchCanvas()
+        self.canvas.setMinimumHeight(220)
+        layout.addWidget(self.canvas, 1)
+        self.caption_label = QLabel("Select a saved bow")
+        self.caption_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.caption_label.setWordWrap(True)
+        layout.addWidget(self.caption_label)
+        if bow_record is not None:
+            self.set_bow_record(bow_record)
+
+    def set_bow_record(self, bow_record):
+        if bow_record == self._bow_record:
+            return
+        self._bow_record = dict(bow_record) if bow_record is not None else None
+        self._bow_model = None
+        self._full_draw_state = None
+        if bow_record is None:
+            self.caption_label.setText("Select a saved bow")
+            self.canvas.set_shape(None, [], [], 0.0)
+            return
+
+        try:
+            style_key = bow_record["style_key"]
+            material_key = bow_record["material_key"]
+            backing_key = bow_record["backing_key"]
+            brace_height_cm = float(bow_record["brace_height_cm"])
+            draw_length_inches = float(bow_record["draw_length_inches"])
+            bow_model = build_bow_from_10cm_stations(
+                style_key=style_key,
+                material_key=material_key,
+                backing_key=backing_key,
+                ntn_length_cm=float(bow_record["ntn_length_cm"]),
+                riser_length_cm=float(bow_record.get("riser_length_cm", 0.0)),
+                user_stations=bow_record["user_stations"],
+                recurve_len_cm=float(bow_record.get("recurve_len_cm", 0.0)),
+                recurve_angle_deg=float(bow_record.get("recurve_angle_deg", 0.0)),
+                belly_key=bow_record.get("belly_key", "None (Wood Belly)"),
+                off_center_mm=float(bow_record.get("off_center_mm", 0.0)),
+            )
+            from test_bow_engine import simulate_full_draw_curve_fiber
+
+            simulation = simulate_full_draw_curve_fiber(
+                bow_model=bow_model,
+                brace_height_cm=brace_height_cm,
+                max_draw_inches=draw_length_inches,
+                arrow_mass_g=30.0,
+                num_draw_steps=12,
+            )
+            self._bow_model = bow_model
+            self._full_draw_state = simulation["full_draw_state"]
+            self.canvas.set_shape(
+                self._bow_model,
+                self._full_draw_state["xs_m"],
+                self._full_draw_state["ys_m"],
+                self._full_draw_state["draw_y_m"],
+            )
+            self.caption_label.setText(
+                f'{bow_record["name"]} | '
+                f'{float(bow_record.get("draw_weight_lbs", 0.0)):.1f} lbs | '
+                f'Brace {brace_height_cm:.1f} cm | '
+                f'Draw {draw_length_inches:.1f}"'
+            )
+        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            self.caption_label.setText(f"Could not preview saved bow: {exc}")
+            self.canvas.set_shape(None, [], [], 0.0)
+
+
 class BowGeometryWindow(QWidget):
     """Interactive PySide6 window for configuring bow style, wood, riser, side recurve, and 10-cm stations."""
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Bow Geometry, Cross-Section & Side Profile Builder")
+        self.setWindowTitle("Bow Builder & Tuning")
         self.setMinimumSize(1020, 660)
         self.current_bow_model = None
         self.tillering_window = None
@@ -1042,13 +1404,37 @@ class BowGeometryWindow(QWidget):
             )
             return
 
-        names = [str(record["name"]) for record in valid_records]
-        selected_name, accepted = QInputDialog.getItem(
-            self, "Load Saved Bow", "Select a bow:", names, 0, False
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Load Saved Bow")
+        dialog.setMinimumSize(780, 470)
+        dialog_layout = QVBoxLayout(dialog)
+        choices_layout = QHBoxLayout()
+        bow_list = QListWidget()
+        bow_list.addItems([str(record["name"]) for record in valid_records])
+        bow_preview = SavedBowStretchPreview()
+        choices_layout.addWidget(bow_list, 1)
+        choices_layout.addWidget(bow_preview, 2)
+        dialog_layout.addLayout(choices_layout, 1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Open
+            | QDialogButtonBox.StandardButton.Cancel
         )
-        if not accepted:
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        dialog_layout.addWidget(buttons)
+        bow_list.currentRowChanged.connect(
+            lambda row: bow_preview.set_bow_record(
+                valid_records[row] if 0 <= row < len(valid_records) else None
+            )
+        )
+        bow_list.itemDoubleClicked.connect(lambda _item: dialog.accept())
+        bow_list.setCurrentRow(0)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        record = valid_records[names.index(selected_name)]
+        selected_row = bow_list.currentRow()
+        if not 0 <= selected_row < len(valid_records):
+            return
+        record = valid_records[selected_row]
 
         self.style_combo.setCurrentText(record["style_key"])
         if record.get("material_key") in BOW_MATERIALS:
@@ -1206,6 +1592,11 @@ class BowGeometryWindow(QWidget):
             recurve_angle_deg=recurve_deg,
             belly_key=belly_key,
             off_center_mm=off_center_mm,
+        )
+        self.cross_section_canvas.set_material_colors(
+            mat["colors"],
+            backing_key=backing_key,
+            belly_key=belly_key,
         )
 
         working = [st for st in self.current_bow_model["stations"] if not st["is_rigid"]]

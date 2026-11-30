@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMessageBox,
     QPushButton,
@@ -18,7 +19,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from arrow_dimensions import FLETCHING_SIZES, calculate_arrow_properties
+from arrow_dimensions import (
+    ArrowDimensionsWindow,
+    FLETCHING_SIZES,
+    calculate_arrow_properties,
+)
 from arrow_material import ARROW_MATERIALS, get_arrow_material
 from bow_material import BOW_MATERIALS
 from flight_archery import (
@@ -38,7 +43,9 @@ MAX_SHOTS = 5
 SAVED_BOWS_FILE = Path("saved_bows.json")
 SAVED_ARROWS_FILE = Path("saved_arrows.json")
 CUSTOM_BOW_ENTRY = "Custom / Quick Bow (Manual Weight)"
-CUSTOM_ARROW_ENTRY = "Quick Custom Arrow (No Name)"
+TEMPORARY_ARROW_ENTRY = "Custom / Temporary Arrow (Full Physics)"
+LBS_TO_NEWTONS = 4.448221615
+MANUAL_BOW_EFFICIENCY = 0.75
 
 
 class LiveSightCanvas(QWidget):
@@ -951,6 +958,8 @@ class TargetShootingWindow(QWidget):
         super().__init__()
         self.setWindowTitle("Target & Shooting Simulator")
         self.arrow_window = arrow_window
+        self.temporary_arrow_record = None
+        self.temporary_arrow_window = None
         self.last_shot = None
         self.trajectory_graph_window = None
         self.shot_history = []
@@ -963,9 +972,13 @@ class TargetShootingWindow(QWidget):
         self.bow_select_combo = QComboBox()
         self.arrow_select_combo = QComboBox()
         self.distance_spin = self._spin_box(10.0, 100.0, 30.0, 1.0, " m")
-        self.energy_spin = self._spin_box(0.1, 1000.0, 45.0, 1.0, " J")
+        self.energy_spin = self._spin_box(0.0, 1000.0, 45.0, 1.0, " J")
+        self.energy_spin.setReadOnly(True)
         self.draw_weight_spin = self._spin_box(15.0, 120.0, 45.0, 1.0, " lbs")
+        self.custom_brace_spin = self._spin_box(2.0, 12.0, 5.0, 0.1, " in")
+        self.custom_draw_length_spin = self._spin_box(10.0, 40.0, 28.0, 0.1, " in")
         self.draw_length_label = QLabel("—")
+        self.bow_power_stroke_label = QLabel("—")
         self.bow_off_center_label = QLabel("—")
         self.center_offset_spin = self._spin_box(0.0, 20.0, 5.0, 0.5, " mm")
         self.center_offset_direction = QComboBox()
@@ -986,30 +999,29 @@ class TargetShootingWindow(QWidget):
         self.horizontal_angle_label = self._angle_readout()
         self.live_sight_canvas = LiveSightCanvas()
 
-        self.quick_custom_arrow_group = QGroupBox("Quick Custom Arrow")
-        quick_arrow_form = QFormLayout()
-        self.quick_arrow_weight_spin = self._spin_box(
-            5.0, 200.0, 32.0, 0.5, " g"
+        self.configure_temp_arrow_button = QPushButton(
+            "Configure Temporary Arrow (Full Builder)"
         )
-        self.quick_arrow_spine_spin = self._spin_box(
-            50.0, 2000.0, 500.0, 10.0, ""
+        self.configure_temp_arrow_button.clicked.connect(
+            self._configure_temporary_arrow
         )
-        self.quick_arrow_point_spin = self._spin_box(
-            0.0, 500.0, 125.0, 5.0, " gr"
+        self.save_temp_arrow_button = QPushButton(
+            "Save Current Temp Arrow to Library..."
         )
-        quick_arrow_form.addRow("Total Arrow Weight:", self.quick_arrow_weight_spin)
-        quick_arrow_form.addRow("Static Spine:", self.quick_arrow_spine_spin)
-        quick_arrow_form.addRow("Point Weight:", self.quick_arrow_point_spin)
-        self.quick_custom_arrow_group.setLayout(quick_arrow_form)
-        self.quick_custom_arrow_group.hide()
+        self.save_temp_arrow_button.clicked.connect(
+            self._save_temporary_arrow_to_library
+        )
 
         setup_form.addRow("Bow Library:", self.bow_select_combo)
         setup_form.addRow("Arrow Library:", self.arrow_select_combo)
-        setup_form.addRow(self.quick_custom_arrow_group)
+        setup_form.addRow(self.configure_temp_arrow_button)
         setup_form.addRow("Target Distance:", self.distance_spin)
         setup_form.addRow("Energy Transferred to Arrow:", self.energy_spin)
         setup_form.addRow("Bow Draw Weight:", self.draw_weight_spin)
+        setup_form.addRow("Manual Bow Brace Height:", self.custom_brace_spin)
+        setup_form.addRow("Manual Bow Draw Length:", self.custom_draw_length_spin)
         setup_form.addRow("Bow Draw Length:", self.draw_length_label)
+        setup_form.addRow("Brace / Power Stroke:", self.bow_power_stroke_label)
         setup_form.addRow("Bow Off-Center:", self.bow_off_center_label)
         self.center_offset_control = self._directional_control(
             self.center_offset_spin, self.center_offset_direction
@@ -1038,12 +1050,15 @@ class TargetShootingWindow(QWidget):
         self.arrow_select_combo.currentIndexChanged.connect(
             self._on_arrow_selection_changed
         )
-        for control in (
-            self.quick_arrow_weight_spin,
-            self.quick_arrow_spine_spin,
-            self.quick_arrow_point_spin,
-        ):
-            control.valueChanged.connect(self._update_library_energy_preview)
+        self.draw_weight_spin.valueChanged.connect(
+            self._update_library_energy_preview
+        )
+        self.custom_brace_spin.valueChanged.connect(
+            self._update_library_energy_preview
+        )
+        self.custom_draw_length_spin.valueChanged.connect(
+            self._update_library_energy_preview
+        )
         self.distance_spin.valueChanged.connect(self._handle_distance_change)
         self.vertical_aim_spin.valueChanged.connect(self._update_angle_readouts)
         self.horizontal_aim_spin.valueChanged.connect(self._update_angle_readouts)
@@ -1087,6 +1102,8 @@ class TargetShootingWindow(QWidget):
         results_group = QGroupBox("Shot Results & Tuning")
         results_form = QFormLayout()
         results_form.addRow("Arrow:", self.arrow_summary_label)
+        self.power_stroke_telemetry_label = QLabel("—")
+        results_form.addRow("Bow Power Stroke / Stored Energy:", self.power_stroke_telemetry_label)
         results_form.addRow("Aim Angles (elevation / horizontal):", self.aim_label)
         results_form.addRow("Flexural Rigidity (EI):", self.ei_label)
         results_form.addRow("Static Spine:", self.static_spine_label)
@@ -1136,6 +1153,7 @@ class TargetShootingWindow(QWidget):
         session_layout.addStretch()
         session_layout.addWidget(self.new_round_button)
         session_layout.addWidget(self.change_arrow_button)
+        session_layout.addWidget(self.save_temp_arrow_button)
 
         left_layout = QVBoxLayout()
         left_layout.addWidget(setup_group)
@@ -1156,6 +1174,8 @@ class TargetShootingWindow(QWidget):
         self.setLayout(content_layout)
         self.setMinimumSize(1180, 860)
         self.reload_gear_libraries()
+        self._on_bow_selection_changed()
+        self._on_arrow_selection_changed()
         self._update_round_controls()
 
     def _read_library_records(self, path: Path, label: str) -> list[dict]:
@@ -1203,6 +1223,9 @@ class TargetShootingWindow(QWidget):
     def reload_gear_libraries(self):
         previous_bow = self.bow_select_combo.currentData()
         previous_arrow = self.arrow_select_combo.currentData()
+        previous_arrow_was_temporary = (
+            previous_arrow == TEMPORARY_ARROW_ENTRY
+        )
         previous_bow_name = previous_bow.get("name") if isinstance(previous_bow, dict) else None
         previous_arrow_name = previous_arrow.get("name") if isinstance(previous_arrow, dict) else None
 
@@ -1254,7 +1277,9 @@ class TargetShootingWindow(QWidget):
         self.arrow_select_combo.clear()
         for record in arrow_records:
             self.arrow_select_combo.addItem(self._arrow_option_label(record), record)
-        self.arrow_select_combo.addItem(CUSTOM_ARROW_ENTRY, CUSTOM_ARROW_ENTRY)
+        self.arrow_select_combo.addItem(
+            TEMPORARY_ARROW_ENTRY, TEMPORARY_ARROW_ENTRY
+        )
         arrow_index = (
             next(
                 (
@@ -1265,7 +1290,11 @@ class TargetShootingWindow(QWidget):
                 len(arrow_records),
             )
             if previous_arrow_name
-            else (0 if arrow_records else len(arrow_records))
+            else (
+                len(arrow_records)
+                if previous_arrow_was_temporary
+                else (0 if arrow_records else len(arrow_records))
+            )
         )
         self.arrow_select_combo.setCurrentIndex(arrow_index)
         self.arrow_select_combo.blockSignals(False)
@@ -1285,18 +1314,33 @@ class TargetShootingWindow(QWidget):
         record = self._selected_bow_record()
         is_custom = record is None
         self._setup_form.setRowVisible(self.draw_weight_spin, is_custom)
+        self._setup_form.setRowVisible(self.custom_brace_spin, is_custom)
+        self._setup_form.setRowVisible(self.custom_draw_length_spin, is_custom)
         self._setup_form.setRowVisible(self.center_offset_control, is_custom)
         self.draw_weight_spin.setEnabled(is_custom)
-        self.energy_spin.setReadOnly(not is_custom)
+        self.energy_spin.setReadOnly(True)
         self.center_offset_spin.setEnabled(is_custom)
         self.center_offset_direction.setEnabled(is_custom)
         if is_custom:
-            self.draw_length_label.setText("Manual")
             self.bow_off_center_label.setText("Manual center-shot control")
+            draw_length = self.custom_draw_length_spin.value()
+            brace_height = self.custom_brace_spin.value()
+            self.draw_length_label.setText(f"{draw_length:.1f} in (manual)")
+            self.bow_power_stroke_label.setText(
+                f'{brace_height:.1f}" brace; '
+                f'{max(0.0, draw_length - brace_height):.1f}" power stroke'
+            )
         else:
             self.draw_weight_spin.setValue(float(record["draw_weight_lbs"]))
+            brace_height_cm, draw_length, power_stroke_in = (
+                self._saved_bow_power_stroke(record)
+            )
             self.draw_length_label.setText(
-                f'{float(record.get("draw_length_inches", 0.0)):.1f} in'
+                f'{draw_length:.1f} in'
+            )
+            self.bow_power_stroke_label.setText(
+                f'{brace_height_cm:.1f} cm brace; {power_stroke_in:.1f}" '
+                f"({power_stroke_in * 0.0254:.3f} m) power stroke"
             )
             self.bow_off_center_label.setText(
                 f'{float(record.get("off_center_mm", 0.0)):.1f} mm'
@@ -1304,12 +1348,28 @@ class TargetShootingWindow(QWidget):
         self._update_library_energy_preview()
 
     def _on_arrow_selection_changed(self, *_):
-        is_custom = self._selected_arrow_record() is None
-        self.quick_custom_arrow_group.setVisible(is_custom)
+        is_temporary = (
+            self.arrow_select_combo.currentData() == TEMPORARY_ARROW_ENTRY
+        )
+        if is_temporary and self.temporary_arrow_record is None:
+            self.configure_temp_arrow_button.setText(
+                "Configure Temporary Arrow (Full Builder)"
+            )
+        elif is_temporary:
+            self.configure_temp_arrow_button.setText(
+                "Edit / Change Temporary Arrow (Full Builder)"
+            )
+        self.configure_temp_arrow_button.setVisible(is_temporary)
         self._update_library_energy_preview()
+        self._update_round_controls()
 
     def _selected_arrow_mass_kg(self) -> float:
         arrow_record = self._selected_arrow_record()
+        if (
+            arrow_record is None
+            and self.arrow_select_combo.currentData() == TEMPORARY_ARROW_ENTRY
+        ):
+            arrow_record = self.temporary_arrow_record
         if arrow_record is not None:
             weight_g = float(
                 arrow_record.get(
@@ -1317,9 +1377,33 @@ class TargetShootingWindow(QWidget):
                 )
             )
             return weight_g / 1000.0
-        if self.arrow_select_combo.currentData() == CUSTOM_ARROW_ENTRY:
-            return self.quick_arrow_weight_spin.value() / 1000.0
-        return self._get_arrow_inputs()["total_mass_kg"]
+        return 0.0
+
+    @staticmethod
+    def _saved_bow_power_stroke(bow_record):
+        brace_height_cm = float(bow_record.get("brace_height_cm", 12.7))
+        draw_length_in = float(bow_record.get("draw_length_inches", 28.0))
+        brace_height_in = brace_height_cm / 2.54
+        return (
+            brace_height_cm,
+            draw_length_in,
+            max(0.0, draw_length_in - brace_height_in),
+        )
+
+    def _manual_bow_physics(self):
+        draw_length_in = self.custom_draw_length_spin.value()
+        brace_height_in = self.custom_brace_spin.value()
+        power_stroke_in = max(0.0, draw_length_in - brace_height_in)
+        power_stroke_m = power_stroke_in * 0.0254
+        peak_force_n = self.draw_weight_spin.value() * LBS_TO_NEWTONS
+        stored_energy_j = 0.5 * peak_force_n * power_stroke_m
+        return {
+            "brace_height_in": brace_height_in,
+            "draw_length_in": draw_length_in,
+            "power_stroke_in": power_stroke_in,
+            "power_stroke_m": power_stroke_m,
+            "stored_energy_j": stored_energy_j,
+        }
 
     def _saved_bow_arrow_energy(self, bow_record: dict, arrow_mass_kg: float) -> float:
         stored_energy_j = float(bow_record["stored_energy_j"])
@@ -1344,10 +1428,28 @@ class TargetShootingWindow(QWidget):
     def _update_library_energy_preview(self, *_):
         bow_record = self._selected_bow_record()
         if bow_record is None:
+            self.custom_draw_length_spin.setMinimum(
+                self.custom_brace_spin.value() + 0.1
+            )
+            manual = self._manual_bow_physics()
+            self.energy_spin.setValue(
+                manual["stored_energy_j"] * MANUAL_BOW_EFFICIENCY
+            )
+            self.draw_length_label.setText(
+                f'{manual["draw_length_in"]:.1f} in (manual)'
+            )
+            self.bow_power_stroke_label.setText(
+                f'{manual["brace_height_in"]:.1f}" brace; '
+                f'{manual["power_stroke_in"]:.1f}" '
+                f'({manual["power_stroke_m"]:.3f} m) power stroke'
+            )
+            return
+        arrow_mass_kg = self._selected_arrow_mass_kg()
+        if arrow_mass_kg <= 0.0:
             return
         try:
             energy_j = self._saved_bow_arrow_energy(
-                bow_record, self._selected_arrow_mass_kg()
+                bow_record, arrow_mass_kg
             )
         except (KeyError, TypeError, ValueError) as exc:
             QMessageBox.warning(
@@ -1367,7 +1469,12 @@ class TargetShootingWindow(QWidget):
             f"Total Score: {self.total_score} / {MAX_SHOTS * 10}"
         )
         round_complete = shots_fired == MAX_SHOTS
-        self.shoot_button.setEnabled(not round_complete)
+        arrow_ready = (
+            self.arrow_select_combo.currentData() != TEMPORARY_ARROW_ENTRY
+            or self.temporary_arrow_record is not None
+        )
+        self.shoot_button.setEnabled(not round_complete and arrow_ready)
+        self.trajectory_graph_button.setEnabled(arrow_ready)
         self.shoot_button.setText(
             "Round Complete (5/5)" if round_complete else "Shoot!"
         )
@@ -1379,6 +1486,13 @@ class TargetShootingWindow(QWidget):
             self.arrow_window.set_editing_locked(
                 1 <= shots_fired < MAX_SHOTS
             )
+        is_temporary = (
+            self.arrow_select_combo.currentData() == TEMPORARY_ARROW_ENTRY
+        )
+        self.configure_temp_arrow_button.setEnabled(is_temporary)
+        self.save_temp_arrow_button.setEnabled(
+            is_temporary and self.temporary_arrow_record is not None
+        )
         gear_locked = 1 <= shots_fired < MAX_SHOTS
         self.bow_select_combo.setEnabled(not gear_locked)
         self.arrow_select_combo.setEnabled(not gear_locked)
@@ -1405,6 +1519,90 @@ class TargetShootingWindow(QWidget):
         self.arrow_window.show()
         self.arrow_window.raise_()
         self.arrow_window.activateWindow()
+
+    def _configure_temporary_arrow(self):
+        if self.temporary_arrow_window is None:
+            self.temporary_arrow_window = ArrowDimensionsWindow(
+                temporary_mode=True,
+                on_temporary_arrow_updated=self._on_temporary_arrow_configured,
+            )
+        if self.temporary_arrow_record is not None:
+            self.temporary_arrow_window.load_arrow_record(
+                self.temporary_arrow_record
+            )
+        self.temporary_arrow_window.show()
+        self.temporary_arrow_window.raise_()
+        self.temporary_arrow_window.activateWindow()
+
+    def _on_temporary_arrow_configured(self, record):
+        self.temporary_arrow_record = record
+        self.configure_temp_arrow_button.setText(
+            "Edit / Change Temporary Arrow (Full Builder)"
+        )
+        self._update_library_energy_preview()
+        self._update_round_controls()
+        if (
+            self.trajectory_graph_window is not None
+            and self.trajectory_graph_window.isVisible()
+        ):
+            self.trajectory_graph_window.refresh()
+
+    def _save_temporary_arrow_to_library(self):
+        if self.temporary_arrow_record is None:
+            return
+        name, accepted = QInputDialog.getText(
+            self,
+            "Save Temporary Arrow",
+            "Name this arrow for the library:",
+            text=self.temporary_arrow_record["name"],
+        )
+        if not accepted or not name.strip():
+            return
+        records = []
+        if SAVED_ARROWS_FILE.exists():
+            try:
+                records = json.loads(
+                    SAVED_ARROWS_FILE.read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError) as exc:
+                QMessageBox.critical(
+                    self,
+                    "Could Not Save Arrow",
+                    f"Could not read the arrow library:\n{exc}",
+                )
+                return
+        if not isinstance(records, list) or any(
+            not isinstance(record, dict) for record in records
+        ):
+            QMessageBox.critical(
+                self,
+                "Could Not Save Arrow",
+                "The arrow library must contain only valid arrow records.",
+            )
+            return
+        arrow_record = dict(self.temporary_arrow_record)
+        arrow_record["name"] = name.strip()
+        records = [
+            record for record in records if record.get("name") != name.strip()
+        ]
+        records.append(arrow_record)
+        try:
+            SAVED_ARROWS_FILE.write_text(
+                json.dumps(records, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            QMessageBox.critical(
+                self,
+                "Could Not Save Arrow",
+                f"Could not write the arrow library:\n{exc}",
+            )
+            return
+        self.reload_gear_libraries()
+        QMessageBox.information(
+            self,
+            "Arrow Saved",
+            f"Saved '{name.strip()}' to {SAVED_ARROWS_FILE}.",
+        )
 
     def open_trajectory_graph(self):
         if self.trajectory_graph_window is None:
@@ -1540,115 +1738,101 @@ class TargetShootingWindow(QWidget):
 
     def _get_arrow_inputs(self):
         arrow_record = self._selected_arrow_record()
-        if arrow_record is not None:
-            material_key = arrow_record["material_key"]
-            material = get_arrow_material(material_key)
-            length_cm = float(
-                arrow_record.get("shaft_length_cm", arrow_record.get("length_cm"))
-            )
-            diameter_mm = float(
-                arrow_record.get(
-                    "shaft_diameter_mm", arrow_record.get("outer_diameter_mm")
-                )
-            )
-            wall_thickness_mm = arrow_record.get("wall_thickness_mm")
-            if material["structure"] == "Solid":
-                wall_thickness_mm = None
-            fletch_key = arrow_record.get(
-                "fletching_type", arrow_record.get("fletch_key", "M")
-            )
-            properties = calculate_arrow_properties(
-                material_key=material_key,
-                length_cm=length_cm,
-                outer_diameter_mm=diameter_mm,
-                wall_thickness_mm=wall_thickness_mm,
-                point_weight_grains=float(arrow_record["point_weight_grains"]),
-                fletch_key=fletch_key,
-            )
-            total_mass_g = float(
-                arrow_record.get(
-                    "total_weight_g", arrow_record.get("total_mass_g")
-                )
-            )
-            return {
-                "name": arrow_record["name"],
-                "material_key": material_key,
-                "length_cm": length_cm,
-                "outer_diameter_mm": diameter_mm,
-                "wall_thickness_mm": wall_thickness_mm,
-                "point_weight_grains": float(arrow_record["point_weight_grains"]),
-                "total_mass_kg": total_mass_g / 1000.0,
-                "total_mass_g": total_mass_g,
-                "cd_total": float(
-                    arrow_record.get("cd_total", properties["cd_total"])
-                ),
-                "frontal_area_m2": float(
-                    arrow_record.get(
-                        "frontal_area_m2", properties["frontal_area_m2"]
-                    )
-                ),
-                "fletch_cd": float(
-                    arrow_record.get(
-                        "fletch_cd", FLETCHING_SIZES[fletch_key]["base_fletch_cd"]
-                    )
-                ),
-                "static_spine": float(arrow_record["spine"]),
-            }
+        if (
+            arrow_record is None
+            and self.arrow_select_combo.currentData() == TEMPORARY_ARROW_ENTRY
+        ):
+            arrow_record = self.temporary_arrow_record
+        if arrow_record is None:
+            return None
 
-        if self.arrow_window is None:
-            inputs = {
-                "name": CUSTOM_ARROW_ENTRY,
-                "material_key": "Cedar",
-                "length_cm": 76.0,
-                "outer_diameter_mm": 8.0,
-                "wall_thickness_mm": None,
-                "point_weight_grains": 125.0,
-                "total_mass_kg": 0.032,
-                "total_mass_g": 32.0,
-                "cd_total": 1.5,
-                "frontal_area_m2": math.pi / 4.0 * 0.008**2,
-                "fletch_cd": FLETCHING_SIZES["M"]["base_fletch_cd"],
-                "static_spine": 500.0,
-            }
-        else:
-            state = self.arrow_window.get_current_arrow_state()
-            material_key = self.arrow_window.material_combo.currentText()
-            material = get_arrow_material(material_key)
-            fletch_key = self.arrow_window.fletch_combo.currentData()
-            inputs = {
-                "name": "Arrow Builder",
-                "material_key": material_key,
-                "length_cm": self.arrow_window.length_spin.value(),
-                "outer_diameter_mm": self.arrow_window.od_spin.value(),
-                "wall_thickness_mm": (
-                    None
-                    if material["structure"] == "Solid"
-                    else self.arrow_window.wall_spin.value()
-                ),
-                "point_weight_grains": self.arrow_window.point_spin.value(),
-                "total_mass_kg": state["total_mass_kg"],
-                "total_mass_g": state["total_mass_g"],
-                "cd_total": state["cd_total"],
-                "frontal_area_m2": state["frontal_area_m2"],
-                "fletch_cd": FLETCHING_SIZES[fletch_key]["base_fletch_cd"],
-                "static_spine": calculate_static_spine(
-                    material_key=material_key,
-                    outer_diameter_mm=self.arrow_window.od_spin.value(),
-                    wall_thickness_mm=(
-                        None
-                        if material["structure"] == "Solid"
-                        else self.arrow_window.wall_spin.value()
-                    ),
-                )["static_spine"],
-            }
-
-        if self.arrow_select_combo.currentData() == CUSTOM_ARROW_ENTRY:
-            inputs["name"] = CUSTOM_ARROW_ENTRY
-            inputs["total_mass_g"] = self.quick_arrow_weight_spin.value()
-            inputs["total_mass_kg"] = inputs["total_mass_g"] / 1000.0
-            inputs["point_weight_grains"] = self.quick_arrow_point_spin.value()
-            inputs["static_spine"] = self.quick_arrow_spine_spin.value()
-        return inputs
+        material_key = arrow_record["material_key"]
+        material = get_arrow_material(material_key)
+        length_cm = float(
+            arrow_record.get("shaft_length_cm", arrow_record.get("length_cm"))
+        )
+        diameter_mm = float(
+            arrow_record.get(
+                "shaft_diameter_mm", arrow_record.get("outer_diameter_mm")
+            )
+        )
+        wall_thickness_mm = arrow_record.get("wall_thickness_mm")
+        if material["structure"] == "Solid":
+            wall_thickness_mm = None
+        fletch_key = arrow_record.get(
+            "fletching_type", arrow_record.get("fletch_key", "M")
+        )
+        fletch = FLETCHING_SIZES[fletch_key]
+        fletch_length_in = float(
+            arrow_record.get("fletching_length_in", fletch["length_in"])
+        )
+        fletch_height_in = float(
+            arrow_record.get("fletching_height_in", fletch["height_in"])
+        )
+        helix_angle_deg = float(
+            arrow_record.get("fletching_helix_angle_deg", 0.0)
+        )
+        properties = calculate_arrow_properties(
+            material_key=material_key,
+            length_cm=length_cm,
+            outer_diameter_mm=diameter_mm,
+            wall_thickness_mm=wall_thickness_mm,
+            point_weight_grains=float(arrow_record["point_weight_grains"]),
+            fletch_key=fletch_key,
+            fletching_length_in=fletch_length_in,
+            fletching_height_in=fletch_height_in,
+            helical_angle_deg=helix_angle_deg,
+        )
+        total_mass_g = float(
+            arrow_record.get("total_weight_g", arrow_record.get("total_mass_g"))
+        )
+        total_mass_grains = float(
+            arrow_record.get(
+                "total_weight_grains",
+                arrow_record.get("total_mass_grains", properties["total_mass_grains"]),
+            )
+        )
+        length_in = length_cm / 2.54
+        shaft_grains = float(
+            arrow_record.get("shaft_mass_grains", properties["shaft_mass_grains"])
+        )
+        fletch_grains = float(
+            arrow_record.get(
+                "fletching_weight_grains", properties["fletch_mass_grains"]
+            )
+        )
+        calculated_foc = (
+            (
+                shaft_grains * (length_in / 2.0)
+                + float(arrow_record["point_weight_grains"]) * length_in
+                + fletch_grains
+                * (fletch_length_in / 2.0)
+            )
+            / total_mass_grains
+            - 0.5
+        ) / length_in * 100.0
+        return {
+            "name": arrow_record["name"],
+            "material_key": material_key,
+            "length_cm": length_cm,
+            "outer_diameter_mm": diameter_mm,
+            "wall_thickness_mm": wall_thickness_mm,
+            "point_weight_grains": float(arrow_record["point_weight_grains"]),
+            "total_mass_kg": total_mass_g / 1000.0,
+            "total_mass_g": total_mass_g,
+            "cd_total": properties["cd_total"],
+            "frontal_area_m2": properties["frontal_area_m2"],
+            "fletch_cd": properties["fletch_cd"],
+            "fletching_length_in": fletch_length_in,
+            "fletching_height_in": fletch_height_in,
+            "fletching_helix_angle_deg": helix_angle_deg,
+            "foc_percent": float(
+                arrow_record.get("foc_percent", calculated_foc)
+            ),
+            "static_spine": float(
+                arrow_record.get("static_spine", arrow_record["spine"])
+            ),
+        }
 
     @staticmethod
     def _score_impact(dx_cm, dy_cm):
@@ -1675,8 +1859,23 @@ class TargetShootingWindow(QWidget):
 
     def _simulate_current_flight(self):
         arrow = self._get_arrow_inputs()
+        if arrow is None:
+            return None
         distance_m = self.distance_spin.value()
         bow_record = self._selected_bow_record()
+        if bow_record is None:
+            manual_bow = self._manual_bow_physics()
+            bow_draw_length_inches = manual_bow["draw_length_in"]
+            bow_brace_height_cm = manual_bow["brace_height_in"] * 2.54
+            bow_power_stroke_in = manual_bow["power_stroke_in"]
+            bow_stored_energy_j = manual_bow["stored_energy_j"]
+        else:
+            (
+                bow_brace_height_cm,
+                bow_draw_length_inches,
+                bow_power_stroke_in,
+            ) = self._saved_bow_power_stroke(bow_record)
+            bow_stored_energy_j = float(bow_record.get("stored_energy_j", 0.0))
         bow_draw_weight_lbs = (
             float(bow_record["draw_weight_lbs"])
             if bow_record is not None
@@ -1714,6 +1913,7 @@ class TargetShootingWindow(QWidget):
             point_weight_grains=arrow["point_weight_grains"],
             center_offset_mm=center_offset_mm,
             bow_draw_weight_lbs=bow_draw_weight_lbs,
+            draw_length_inches=bow_draw_length_inches,
         )
         arrow_energy_j = (
             self._saved_bow_arrow_energy(bow_record, arrow["total_mass_kg"])
@@ -1742,11 +1942,10 @@ class TargetShootingWindow(QWidget):
             "distance_m": distance_m,
             "bow_draw_weight_lbs": bow_draw_weight_lbs,
             "arrow_energy_j": arrow_energy_j,
-            "bow_draw_length_inches": (
-                float(bow_record.get("draw_length_inches", 0.0))
-                if bow_record is not None
-                else None
-            ),
+            "bow_draw_length_inches": bow_draw_length_inches,
+            "bow_brace_height_cm": bow_brace_height_cm,
+            "bow_power_stroke_inches": bow_power_stroke_in,
+            "bow_stored_energy_j": bow_stored_energy_j,
             "release_height_m": release_height_m,
             "aim_vertical_cm": aim_vertical_cm,
             "aim_horizontal_cm": aim_horizontal_cm,
@@ -1826,6 +2025,8 @@ class TargetShootingWindow(QWidget):
 
         shot_number = len(self.shot_history) + 1
         simulation = self._simulate_current_flight()
+        if simulation is None:
+            return None
         arrow = simulation["arrow"]
         distance_m = simulation["distance_m"]
         release_height_m = simulation["release_height_m"]
@@ -1845,6 +2046,7 @@ class TargetShootingWindow(QWidget):
             spine_diff=tuning["spine_diff"],
             bow_draw_weight_lbs=simulation["bow_draw_weight_lbs"],
             v0_mps=launch_speed,
+            foc_percent=arrow["foc_percent"],
         )
         sigma_cm = distance_m * dispersion["sigma_rad"] * 100.0
         group_radius_90_cm = distance_m * dispersion["r90_rad"] * 100.0
@@ -1991,7 +2193,16 @@ class TargetShootingWindow(QWidget):
 
         self.arrow_summary_label.setText(
             f'{arrow["name"]} | {arrow["material_key"]} | '
-            f'{arrow["length_cm"]:.1f} cm | {arrow["total_mass_g"]:.1f} g'
+            f'{arrow["length_cm"]:.1f} cm | {arrow["total_mass_g"]:.1f} g | '
+            f'FOC {arrow["foc_percent"]:.1f}% | '
+            f'{arrow["fletching_helix_angle_deg"]:+.1f}° helical'
+        )
+        self.power_stroke_telemetry_label.setText(
+            f'{simulation["bow_brace_height_cm"]:.1f} cm brace / '
+            f'{simulation["bow_draw_length_inches"]:.1f}" draw / '
+            f'{simulation["bow_power_stroke_inches"]:.1f}" stroke '
+            f'({simulation["bow_power_stroke_inches"] * 0.0254:.3f} m); '
+            f'{simulation["bow_stored_energy_j"]:.1f} J stored'
         )
         self.aim_label.setText(
             f"{math.degrees(elevation_angle_rad):.2f}° / "
@@ -2031,8 +2242,19 @@ class TargetShootingWindow(QWidget):
             "center_offset_mm": center_offset_mm,
             "bow_draw_weight_lbs": simulation["bow_draw_weight_lbs"],
             "bow_draw_length_inches": simulation["bow_draw_length_inches"],
+            "bow_brace_height_cm": simulation["bow_brace_height_cm"],
+            "bow_power_stroke_inches": simulation["bow_power_stroke_inches"],
+            "bow_stored_energy_j": simulation["bow_stored_energy_j"],
             "arrow_energy_j": simulation["arrow_energy_j"],
             "arrow_name": arrow["name"],
+            "arrow_point_weight_grains": arrow["point_weight_grains"],
+            "arrow_foc_percent": arrow["foc_percent"],
+            "arrow_cd_total": arrow["cd_total"],
+            "arrow_fletching_length_in": arrow["fletching_length_in"],
+            "arrow_fletching_height_in": arrow["fletching_height_in"],
+            "arrow_fletching_helix_angle_deg": (
+                arrow["fletching_helix_angle_deg"]
+            ),
             "arrow_static_spine": spine["static_spine"],
             "vertical_aim_offset_cm": aim_vertical_cm,
             "horizontal_aim_offset_cm": aim_horizontal_cm,
