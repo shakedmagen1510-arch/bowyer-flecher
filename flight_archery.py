@@ -20,7 +20,7 @@ from arrow_material import get_arrow_material
 G = 9.80665                 # תאוצת הכובד [m/s^2]
 RHO_AIR = 1.225             # צפיפות אוויר בגובה פני הים [kg/m^3]
 ASTM_SPAN_M = 0.7112        # מפתח בדיקת Spine תקני: 28 אינץ' [m]
-ASTM_LOAD_N = 8.896443      # משקולת בדיקה תקנית: 2 lbf [N]
+ASTM_LOAD_N = 8.6295        # משקולת בדיקה תקנית: 1.94 lbf [N]
 
 
 def calculate_static_spine(
@@ -30,7 +30,7 @@ def calculate_static_spine(
 ) -> dict:
     """
     Calculate flexural rigidity EI [N*m^2] and ASTM static spine (deflection in thousandths of an inch
-    for a 28-inch span under a 2 lb center load).
+    for a 28-inch span under a 1.94 lb center load).
     """
     material = get_arrow_material(material_key)
     e_pa = material["youngs_modulus_pa"]
@@ -53,7 +53,9 @@ def calculate_static_spine(
         raise ValueError("Shaft flexural rigidity must be positive.")
 
     # שקיעה במרכז קורה פשוטה: delta = P * L^3 / (48 * E * I)
-    deflection_m = (ASTM_LOAD_N * (ASTM_SPAN_M**3)) / (48.0 * ei)
+    deflection_m = (ASTM_LOAD_N * (ASTM_SPAN_M**3)) / (
+        48.0 * max(ei, 1e-6)
+    )
     static_spine = (deflection_m / 0.0254) * 1000.0
 
     return {
