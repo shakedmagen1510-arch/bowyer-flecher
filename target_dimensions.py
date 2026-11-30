@@ -23,6 +23,7 @@ from arrow_dimensions import (
     ArrowDimensionsWindow,
     FLETCHING_SIZES,
     calculate_arrow_properties,
+    recalculate_arrow_record,
 )
 from arrow_material import ARROW_MATERIALS, get_arrow_material
 from bow_material import BOW_MATERIALS
@@ -1241,7 +1242,7 @@ class TargetShootingWindow(QWidget):
             and "virtual_limb_mass_g" in record
         ]
         arrow_records = [
-            record
+            recalculate_arrow_record(record)
             for record in arrow_records
             if record.get("name")
             and record.get("material_key") in ARROW_MATERIALS
@@ -1746,6 +1747,7 @@ class TargetShootingWindow(QWidget):
         if arrow_record is None:
             return None
 
+        arrow_record = recalculate_arrow_record(arrow_record)
         material_key = arrow_record["material_key"]
         material = get_arrow_material(material_key)
         length_cm = float(

@@ -37,6 +37,10 @@ SAVED_ARROWS_FILE = Path("saved_arrows.json")
 # טווחי קוטר (מ"מ) ועובי דופן ברירת מחדל (מ"מ) לפי חומר
 MATERIAL_GEOMETRY_LIMITS = {
     "Cedar": {"min_od": 6.0, "max_od": 12.0, "default_od": 8.0, "default_wall": None},
+    "Sitka Spruce": {"min_od": 6.0, "max_od": 12.0, "default_od": 8.0, "default_wall": None},
+    "Ash": {"min_od": 6.0, "max_od": 12.0, "default_od": 8.0, "default_wall": None},
+    "Birch": {"min_od": 6.0, "max_od": 12.0, "default_od": 8.0, "default_wall": None},
+    "Oak": {"min_od": 6.0, "max_od": 12.0, "default_od": 8.0, "default_wall": None},
     "Bamboo": {"min_od": 6.0, "max_od": 9.0, "default_od": 8.0, "default_wall": 2.0},
     "Fiberglass": {"min_od": 5.0, "max_od": 9.0, "default_od": 7.0, "default_wall": 1.2},
     "Carbon": {"min_od": 5.0, "max_od": 9.0, "default_od": 6.5, "default_wall": 0.8},
@@ -472,6 +476,77 @@ def calculate_arrow_properties(
         "fletch_cd": cd_fletching,
         "cd_total": cd_total,
     }
+
+
+def recalculate_arrow_record(record: dict) -> dict:
+    """Rebuild saved-arrow values derived from its geometry and components."""
+    material_key = record["material_key"]
+    material = get_arrow_material(material_key)
+    length_cm = float(record.get("shaft_length_cm", record.get("length_cm")))
+    outer_diameter_mm = float(
+        record.get("shaft_diameter_mm", record.get("outer_diameter_mm"))
+    )
+    wall_thickness_mm = record.get("wall_thickness_mm")
+    if material["structure"] == "Solid":
+        wall_thickness_mm = None
+
+    fletch_key = record.get("fletching_type", record.get("fletch_key", "M"))
+    fletch = FLETCHING_SIZES[fletch_key]
+    fletching_length_in = float(
+        record.get("fletching_length_in", fletch["length_in"])
+    )
+    fletching_height_in = float(
+        record.get("fletching_height_in", fletch["height_in"])
+    )
+    point_weight_grains = float(record["point_weight_grains"])
+    properties = calculate_arrow_properties(
+        material_key=material_key,
+        length_cm=length_cm,
+        outer_diameter_mm=outer_diameter_mm,
+        wall_thickness_mm=wall_thickness_mm,
+        point_weight_grains=point_weight_grains,
+        fletch_key=fletch_key,
+        fletching_length_in=fletching_length_in,
+        fletching_height_in=fletching_height_in,
+        helical_angle_deg=float(record.get("fletching_helix_angle_deg", 0.0)),
+    )
+    spine = calculate_static_spine(
+        material_key=material_key,
+        outer_diameter_mm=outer_diameter_mm,
+        wall_thickness_mm=wall_thickness_mm,
+    )
+    length_in = length_cm / 2.54
+    balance_from_nock_in = (
+        properties["shaft_mass_grains"] * (length_in / 2.0)
+        + point_weight_grains * length_in
+        + properties["fletch_mass_grains"] * (fletching_length_in / 2.0)
+    ) / properties["total_mass_grains"]
+    foc_percent = (
+        (balance_from_nock_in - length_in / 2.0) / length_in * 100.0
+    )
+
+    updated_record = dict(record)
+    updated_record.update(
+        {
+            "ei_nm2": spine["ei_nm2"],
+            "spine": spine["static_spine"],
+            "static_spine": spine["static_spine"],
+            "total_weight_g": properties["total_mass_g"],
+            "total_weight_grains": properties["total_mass_grains"],
+            "total_mass_g": properties["total_mass_g"],
+            "total_mass_grains": properties["total_mass_grains"],
+            "total_mass_kg": properties["total_mass_kg"],
+            "shaft_mass_g": properties["shaft_mass_g"],
+            "shaft_mass_grains": properties["shaft_mass_grains"],
+            "fletching_weight_grains": properties["fletch_mass_grains"],
+            "foc_percent": foc_percent,
+            "fletch_cd": properties["fletch_cd"],
+            "cd_total": properties["cd_total"],
+            "frontal_area_m2": properties["frontal_area_m2"],
+            "gpi": properties["gpi"],
+        }
+    )
+    return updated_record
 
 
 class ArrowDimensionsWindow(QWidget):
