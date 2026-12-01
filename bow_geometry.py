@@ -203,6 +203,76 @@ def compute_exact_cross_section(
     raise ValueError(f"Unknown cross-section type: '{section_type}'")
 
 
+def _composite_section_properties(
+    width_m: float,
+    core_thickness_m: float,
+    core_section: dict,
+    core_modulus_pa: float,
+    has_fiberglass_back: bool,
+    has_fiberglass_belly: bool,
+) -> dict:
+    """Return transformed-section EI and outer-fiber distances for fiberglass faces."""
+    glass_thickness_m = 0.001
+    glass_material = BOW_MATERIALS["Unidirectional Fiberglass"]
+    glass_modulus_pa = glass_material["youngs_modulus_pa"]
+    back_area_m2 = width_m * glass_thickness_m if has_fiberglass_back else 0.0
+    belly_area_m2 = width_m * glass_thickness_m if has_fiberglass_belly else 0.0
+    back_centroid_m = -core_section["c_back_m"] - glass_thickness_m / 2.0
+    belly_centroid_m = core_section["c_belly_m"] + glass_thickness_m / 2.0
+
+    weighted_area = core_modulus_pa * core_section["area_m2"]
+    first_moment = 0.0
+    if has_fiberglass_back:
+        weighted_area += glass_modulus_pa * back_area_m2
+        first_moment += glass_modulus_pa * back_area_m2 * back_centroid_m
+    if has_fiberglass_belly:
+        weighted_area += glass_modulus_pa * belly_area_m2
+        first_moment += glass_modulus_pa * belly_area_m2 * belly_centroid_m
+
+    neutral_axis_offset_m = first_moment / weighted_area
+    ei_nm2 = core_modulus_pa * (
+        core_section["inertia_m4"]
+        + core_section["area_m2"] * neutral_axis_offset_m**2
+    )
+    if has_fiberglass_back:
+        ei_nm2 += glass_modulus_pa * (
+            width_m * glass_thickness_m**3 / 12.0
+            + back_area_m2 * (back_centroid_m - neutral_axis_offset_m) ** 2
+        )
+    if has_fiberglass_belly:
+        ei_nm2 += glass_modulus_pa * (
+            width_m * glass_thickness_m**3 / 12.0
+            + belly_area_m2 * (belly_centroid_m - neutral_axis_offset_m) ** 2
+        )
+
+    return {
+        "ei_nm2": ei_nm2,
+        "neutral_axis_from_core_back_m": (
+            core_section["c_back_m"] + neutral_axis_offset_m
+        ),
+        "c_back_m": (
+            core_section["c_back_m"]
+            + neutral_axis_offset_m
+            + (glass_thickness_m if has_fiberglass_back else 0.0)
+        ),
+        "c_belly_m": (
+            core_section["c_belly_m"]
+            - neutral_axis_offset_m
+            + (glass_thickness_m if has_fiberglass_belly else 0.0)
+        ),
+        "thickness_m": (
+            core_thickness_m
+            + glass_thickness_m * (has_fiberglass_back + has_fiberglass_belly)
+        ),
+        "glass_mass_per_length_kg_m": (
+            glass_material["density_kg_m3"]
+            * width_m
+            * glass_thickness_m
+            * (has_fiberglass_back + has_fiberglass_belly)
+        ),
+    }
+
+
 def compute_unstrung_side_profile(
     s_m: float,
     half_len_m: float,
@@ -366,8 +436,13 @@ def build_bow_from_10cm_stations(
 
     ds = half_len_m / num_interp_stations
     rho = mat["density_kg_m3"]
-    e_eff = mat["youngs_modulus_pa"] * backing["stiffness_multiplier"]
+    e_eff = mat.get("E_tension_pa", mat["youngs_modulus_pa"]) * backing[
+        "stiffness_multiplier"
+    ]
     added_backing_mass = backing["added_mass_kg_m2"]
+    fiberglass_key = "Unidirectional Fiberglass (1.0 mm Strip)"
+    has_fiberglass_back = backing_key == fiberglass_key
+    has_fiberglass_belly = belly_key == fiberglass_key
 
     stations = []
     half_mass_kg = 0.0
@@ -392,8 +467,12 @@ def build_bow_from_10cm_stations(
             recurve_exit_angle_rad=eff_recurve_rad,
         )
 
-        has_horn = False
-        if belly_key != "None (Wood Belly)" and not is_rigid:
+        has_horn = has_fiberglass_belly and not is_rigid
+        if (
+            belly_key != "None (Wood Belly)"
+            and not has_fiberglass_belly
+            and not is_rigid
+        ):
             if has_recurve and eff_recurve_len_m > 0.0:
                 has_horn = s_mid <= half_len_m - eff_recurve_len_m
             else:
@@ -405,7 +484,15 @@ def build_bow_from_10cm_stations(
         belly_stiffness = (
             belly_laminate["stiffness_multiplier"] if has_horn else 1.0
         )
-        ei_nm2 = e_eff * belly_stiffness * sec["inertia_m4"] * stiffness_boost
+        section_properties = _composite_section_properties(
+            width_m=w_m,
+            core_thickness_m=t_m,
+            core_section=sec,
+            core_modulus_pa=e_eff * belly_stiffness,
+            has_fiberglass_back=has_fiberglass_back and not is_rigid,
+            has_fiberglass_belly=has_fiberglass_belly and not is_rigid,
+        )
+        ei_nm2 = section_properties["ei_nm2"] * stiffness_boost
 
         added_belly_mass = (
             belly_laminate["added_mass_kg_m2"] * w_m if has_horn else 0.0
@@ -414,6 +501,7 @@ def build_bow_from_10cm_stations(
             rho * sec["area_m2"]
             + added_backing_mass * w_m
             + added_belly_mass
+            + section_properties["glass_mass_per_length_kg_m"]
         ) * ds
         half_mass_kg += seg_mass_kg
         half_rot_inertia += seg_mass_kg * (s_mid**2)
@@ -432,11 +520,19 @@ def build_bow_from_10cm_stations(
                 "theta0_rad": side["theta0_rad"],
                 "kappa0_inv_m": side["kappa0_inv_m"],
                 "width_m": w_m,
-                "thickness_m": t_m,
+                "thickness_m": section_properties["thickness_m"],
+                "core_thickness_m": t_m,
                 "area_m2": sec["area_m2"],
                 "inertia_m4": sec["inertia_m4"],
-                "c_back_m": sec["c_back_m"],
-                "c_belly_m": sec["c_belly_m"],
+                "core_c_back_m": sec["c_back_m"],
+                "core_c_belly_m": sec["c_belly_m"],
+                "c_back_m": section_properties["c_back_m"],
+                "c_belly_m": section_properties["c_belly_m"],
+                "neutral_axis_from_core_back_m": (
+                    section_properties["neutral_axis_from_core_back_m"]
+                ),
+                "has_fiberglass_back": has_fiberglass_back and not is_rigid,
+                "has_fiberglass_belly": has_fiberglass_belly and not is_rigid,
                 "ei_nm2": ei_nm2,
                 "mass_kg": seg_mass_kg,
             }
@@ -509,7 +605,11 @@ class SideAndFrontProfileCanvas(QWidget):
         back_overlay = {
             "Rawhide Backing": QColor("#b78c67"),
             "Sinew Backing": QColor("#ead9b8"),
+            "Unidirectional Fiberglass (1.0 mm Strip)": QColor("#d4b483"),
         }.get(backing_key)
+        fiberglass_belly = (
+            belly_key == "Unidirectional Fiberglass (1.0 mm Strip)"
+        )
         horn_overlay = (
             QColor("#262629") if "horn" in belly_key.lower() else None
         )
@@ -612,6 +712,14 @@ class SideAndFrontProfileCanvas(QWidget):
                         painter.drawLine(
                             belly_points[index], belly_points[index + 1]
                         )
+        if fiberglass_belly:
+            painter.setPen(QPen(QColor("#d4b483"), 3.0))
+            for belly_points in (upper_belly, lower_belly):
+                for index in range(len(belly_points) - 1):
+                    if stations[index].get("has_fiberglass_belly", False):
+                        painter.drawLine(
+                            belly_points[index], belly_points[index + 1]
+                        )
 
         face_left = split_x + 8.0
         face_width = self.width() - face_left - 8.0
@@ -675,8 +783,8 @@ class SideAndFrontProfileCanvas(QWidget):
                 QPointF(x_grain, 28.0),
                 QPointF(x_grain + 5.0, self.height() - 24.0),
             )
-        if back_overlay is not None:
-            tint = QColor(back_overlay)
+        if back_overlay is not None or fiberglass_belly:
+            tint = QColor("#d4b483") if fiberglass_belly else QColor(back_overlay)
             tint.setAlpha(36)
             painter.fillPath(face_path, QBrush(tint))
         painter.restore()
@@ -850,11 +958,24 @@ class CrossSectionDiagramCanvas(QWidget):
         backing_color = {
             "Rawhide Backing": QColor("#b78c67"),
             "Sinew Backing": QColor("#ead9b8"),
+            "Unidirectional Fiberglass (1.0 mm Strip)": QColor("#d4b483"),
         }.get(self._backing_key)
         if backing_color is not None:
             painter.fillRect(
                 QRectF(left, top, shape_width, shape_height * 0.08),
                 QBrush(backing_color),
+            )
+        if self._belly_key == "Unidirectional Fiberglass (1.0 mm Strip)":
+            fiberglass_belly_color = QColor("#d4b483")
+            fiberglass_belly_color.setAlpha(190)
+            painter.fillRect(
+                QRectF(
+                    left,
+                    bottom - shape_height * 0.08,
+                    shape_width,
+                    shape_height * 0.08,
+                ),
+                QBrush(fiberglass_belly_color),
             )
         painter.restore()
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1030,6 +1151,7 @@ class _SavedBowStretchCanvas(QWidget):
         back_overlay = {
             "Rawhide Backing": QColor("#b78c67"),
             "Sinew Backing": QColor("#ead9b8"),
+            "Unidirectional Fiberglass (1.0 mm Strip)": QColor("#d4b483"),
         }.get(backing, back_color)
         horn_color = QColor("#262629") if "horn" in belly.lower() else belly_color
 
@@ -1070,6 +1192,11 @@ class _SavedBowStretchCanvas(QWidget):
                     painter.drawLine(points[index], points[index + 1])
                 if station.get("has_horn", False):
                     painter.setPen(QPen(horn_color, max(1.5, wood_width * 0.2)))
+                    painter.drawLine(points[index], points[index + 1])
+                if station.get("has_fiberglass_belly", False):
+                    painter.setPen(
+                        QPen(QColor("#d4b483"), max(1.5, wood_width * 0.18))
+                    )
                     painter.drawLine(points[index], points[index + 1])
 
         tip_x = self._xs[-1]

@@ -6,6 +6,27 @@ Supports Longbow, Wide Flatbow, Short Plains / Comanche (bend-through-handle), a
 """
 
 BOW_MATERIALS = {
+    "Unidirectional Fiberglass": {
+        "name": "Unidirectional Fiberglass / פיברגלס חד-כיווני",
+        "category": "Composite",
+        "density_g_cm3": 1.85,
+        "density_kg_m3": 1850.0,
+        "youngs_modulus_gpa": 39.0,
+        "youngs_modulus_pa": 39.0e9,
+        "E_tension_pa": 39.0e9,
+        "E_compression_pa": 38.0e9,
+        "mor_mpa": 550.0,
+        "mor_pa": 550.0e6,
+        "compression_yield_mpa": 550.0,
+        "compression_yield_pa": 550.0e6,
+        "compression_ultimate_pa": 550.0e6,
+        "tensile_ultimate_mpa": 850.0,
+        "tensile_ultimate_pa": 850.0e6,
+        "tension_yield_pa": 850.0e6,
+        "elastic_recovery_eff": 0.93,
+        "compatible_styles": ["Flatbow", "Short Plains (Comanche)", "Recurve", "Longbow"],
+        "notes": "Full solid unidirectional fiberglass core.",
+    },
     "White Mulberry": {
         "name": "White Mulberry (תות לבן)",
         "category": "Hardwood",
@@ -213,6 +234,11 @@ BOW_MATERIALS = {
 }
 
 _BOW_WOOD_COLORS = {
+    "Unidirectional Fiberglass": {
+        "two_tone": False,
+        "back_hex": "#d4b483",
+        "belly_hex": "#d4b483",
+    },
     "Yew": {
         "two_tone": True,
         "back_hex": "#f5e6b8",
@@ -300,6 +326,14 @@ BOW_BACKINGS = {
         "added_mass_kg_m2": 0.85,
         "notes": "High elastic energy storage; essential for extreme-strain short Plains bows.",
     },
+    "Unidirectional Fiberglass (1.0 mm Strip)": {
+        "tensile_multiplier": 1.0,
+        "compression_multiplier": 1.0,
+        "stiffness_multiplier": 1.0,
+        "added_mass_kg_m2": 0.0,
+        "is_fiberglass": True,
+        "notes": "1.0 mm unidirectional fiberglass back strip.",
+    },
 }
 
 BOW_BELLY_LAMINATES = {
@@ -317,6 +351,13 @@ BOW_BELLY_LAMINATES = {
             "Horn belly strips ending at 85% working limb or recurve start; "
             "high compression & energy storage without tip mass"
         ),
+    },
+    "Unidirectional Fiberglass (1.0 mm Strip)": {
+        "stiffness_multiplier": 1.0,
+        "compression_multiplier": 1.0,
+        "added_mass_kg_m2": 0.0,
+        "is_fiberglass": True,
+        "notes": "1.0 mm unidirectional fiberglass belly strip.",
     },
 }
 
