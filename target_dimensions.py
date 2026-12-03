@@ -7,6 +7,7 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
@@ -23,6 +24,8 @@ from arrow_dimensions import (
     ArrowDimensionsWindow,
     FLETCHING_SIZES,
     calculate_arrow_properties,
+    create_default_arrow_configuration,
+    recalculate_arrow_record,
 )
 from arrow_material import ARROW_MATERIALS, get_arrow_material
 from bow_material import BOW_MATERIALS
@@ -46,6 +49,27 @@ CUSTOM_BOW_ENTRY = "Custom / Quick Bow (Manual Weight)"
 TEMPORARY_ARROW_ENTRY = "Custom / Temporary Arrow (Full Physics)"
 LBS_TO_NEWTONS = 4.448221615
 MANUAL_BOW_EFFICIENCY = 0.75
+
+
+def saved_bow_arrow_energy(bow_record: dict, arrow_mass_kg: float) -> float:
+    stored_energy_j = float(bow_record["stored_energy_j"])
+    virtual_mass_kg = float(bow_record["virtual_limb_mass_g"]) / 1000.0
+    material = BOW_MATERIALS.get(bow_record.get("material_key"))
+    if (
+        material is None
+        or not math.isfinite(stored_energy_j)
+        or stored_energy_j < 0.0
+        or not math.isfinite(virtual_mass_kg)
+        or virtual_mass_kg < 0.0
+        or not math.isfinite(arrow_mass_kg)
+        or arrow_mass_kg <= 0.0
+    ):
+        raise ValueError("Saved bow or arrow contains invalid energy or mass data.")
+    return (
+        material["elastic_recovery_eff"]
+        * stored_energy_j
+        * (arrow_mass_kg / (arrow_mass_kg + virtual_mass_kg))
+    )
 
 
 class LiveSightCanvas(QWidget):
@@ -632,6 +656,122 @@ class TargetCanvas(QWidget):
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, value)
 
 
+class WindRoseCanvas(QWidget):
+    def __init__(self, selected_hour=12, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(250, 250)
+        self.selected_hour = selected_hour
+
+    def set_selected_hour(self, hour):
+        self.selected_hour = hour
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setClipRect(event.rect())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#ffffff"))
+        center = QPointF(self.width() / 2.0, self.height() / 2.0)
+        radius = min(self.width(), self.height()) * 0.34
+        painter.setPen(QPen(QColor("#c5cdd4"), 1.4))
+        painter.setBrush(QBrush(QColor("#f8fafb")))
+        painter.drawEllipse(center, radius, radius)
+
+        for hour in range(1, 13):
+            angle = math.radians((hour % 12) * 30.0 - 90.0)
+            unit = QPointF(math.cos(angle), math.sin(angle))
+            perpendicular = QPointF(-unit.y(), unit.x())
+            start = QPointF(
+                center.x() + unit.x() * radius * 0.88,
+                center.y() + unit.y() * radius * 0.88,
+            )
+            tip = QPointF(
+                center.x() + unit.x() * radius * 0.23,
+                center.y() + unit.y() * radius * 0.23,
+            )
+            color = QColor("#1565c0" if hour == self.selected_hour else "#62717d")
+            painter.setPen(QPen(color, 2.8 if hour == self.selected_hour else 1.7))
+            painter.drawLine(start, tip)
+            head_base = QPointF(
+                tip.x() + unit.x() * 9.0,
+                tip.y() + unit.y() * 9.0,
+            )
+            painter.drawLine(
+                tip,
+                QPointF(
+                    head_base.x() + perpendicular.x() * 5.0,
+                    head_base.y() + perpendicular.y() * 5.0,
+                ),
+            )
+            painter.drawLine(
+                tip,
+                QPointF(
+                    head_base.x() - perpendicular.x() * 5.0,
+                    head_base.y() - perpendicular.y() * 5.0,
+                ),
+            )
+            label_point = QPointF(
+                center.x() + unit.x() * radius * 1.16,
+                center.y() + unit.y() * radius * 1.16,
+            )
+            label_rect = QRectF(label_point.x() - 13.0, label_point.y() - 10.0, 26.0, 20.0)
+            painter.setPen(QPen(color))
+            painter.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, str(hour))
+
+        painter.setPen(QPen(QColor("#263238"), 1.0))
+        painter.setBrush(QBrush(QColor("#263238")))
+        painter.drawEllipse(center, 4.0, 4.0)
+        painter.end()
+
+    def mousePressEvent(self, event):
+        center_x = self.width() / 2.0
+        center_y = self.height() / 2.0
+        dx = event.position().x() - center_x
+        dy = event.position().y() - center_y
+        distance = math.hypot(dx, dy)
+        radius = min(self.width(), self.height()) * 0.34
+        if radius * 0.15 <= distance <= radius * 1.25:
+            angle_deg = (math.degrees(math.atan2(dy, dx)) + 90.0) % 360.0
+            hour_index = int(round(angle_deg / 30.0)) % 12
+            self.set_selected_hour(12 if hour_index == 0 else hour_index)
+        super().mousePressEvent(event)
+
+
+class WindDialog(QDialog):
+    def __init__(self, speed_mps=0.0, clock_hour=12, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Add Wind")
+        self.setModal(True)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            QLabel("Select a wind direction. The arrows point inward toward the archer.")
+        )
+        self.wind_rose = WindRoseCanvas(clock_hour)
+        layout.addWidget(self.wind_rose, 1)
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Wind speed:"))
+        self.speed_spin = QDoubleSpinBox()
+        self.speed_spin.setRange(0.0, 30.0)
+        self.speed_spin.setSingleStep(0.5)
+        self.speed_spin.setValue(speed_mps)
+        self.speed_spin.setSuffix(" m/s")
+        controls.addWidget(self.speed_spin)
+        self.clear_button = QPushButton("Clear / 0 m/s")
+        self.clear_button.clicked.connect(self._clear_wind)
+        controls.addWidget(self.clear_button)
+        layout.addLayout(controls)
+
+        self.confirm_button = QPushButton("Confirm")
+        self.confirm_button.clicked.connect(self.accept)
+        layout.addWidget(self.confirm_button)
+
+    def _clear_wind(self):
+        self.speed_spin.setValue(0.0)
+        self.wind_rose.set_selected_hour(12)
+
+
 class TrajectoryGraphCanvas(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -870,13 +1010,329 @@ class TrajectoryGraphCanvas(QWidget):
         painter.end()
 
 
-class TrajectoryGraphWindow(QWidget):
+class CombinedTrajectoryGraphCanvas(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(720, 520)
+        self.graph_data = None
+        self.extra_behind_m = 25.0
+
+    def set_graph_data(self, graph_data, extra_behind_m):
+        self.graph_data = graph_data
+        self.extra_behind_m = extra_behind_m
+        self.update()
+
+    @staticmethod
+    def _nice_tick_step(maximum, divisions=4):
+        raw_step = max(maximum / divisions, 1e-6)
+        magnitude = 10.0 ** math.floor(math.log10(raw_step))
+        normalized = raw_step / magnitude
+        if normalized <= 1.0:
+            multiplier = 1.0
+        elif normalized <= 2.0:
+            multiplier = 2.0
+        elif normalized <= 5.0:
+            multiplier = 5.0
+        else:
+            multiplier = 10.0
+        return multiplier * magnitude
+
+    @staticmethod
+    def _visible_points(points, x_max_m):
+        visible = []
+        previous = None
+        for point in points:
+            if point[0] <= x_max_m:
+                visible.append(point)
+                previous = point
+                continue
+            if previous is not None and point[0] > previous[0]:
+                fraction = (x_max_m - previous[0]) / (point[0] - previous[0])
+                visible.append(
+                    tuple(
+                        previous[index]
+                        + fraction * (point[index] - previous[index])
+                        for index in range(3)
+                    )
+                )
+            break
+        return visible
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setClipRect(event.rect())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#ffffff"))
+        if self.graph_data is None:
+            painter.setPen(QPen(QColor("#58636d")))
+            painter.drawText(
+                self.rect(),
+                Qt.AlignmentFlag.AlignCenter,
+                "No trajectory data available.",
+            )
+            painter.end()
+            return
+
+        data = self.graph_data
+        trajectory = data.get("trajectory_3d")
+        if not trajectory:
+            trajectory = [(x, y, 0.0) for x, y in data["trajectory"]]
+        samples = data.get("trajectory_samples_3d")
+        if not samples:
+            samples = [(x, y, 0.0) for x, y in data["trajectory_samples"]]
+
+        target_distance_m = data["target_distance_m"]
+        x_max_m = target_distance_m + self.extra_behind_m
+        y_max_m = max(
+            1.5,
+            0.33 * target_distance_m,
+            data["max_height_m"] * 1.15,
+            max(point[1] for point in trajectory) * 1.15,
+            2.0,
+        )
+        z_extent_m = 5.0
+        visible_trajectory = self._visible_points(trajectory, x_max_m)
+        visible_samples = [
+            point for point in samples if 0.0 <= point[0] <= x_max_m
+        ]
+        if not visible_trajectory:
+            visible_trajectory = [(0.0, data["release_height_m"], 0.0)]
+
+        left_margin = 74.0
+        right_margin = 22.0
+        top_margin = 28.0
+        bottom_margin = 43.0
+        plot_gap = 47.0
+        available_height = max(
+            120.0,
+            self.height() - top_margin - bottom_margin - plot_gap,
+        )
+        top_height = available_height * 0.56
+        bottom_height = available_height - top_height
+        plot_width = max(1.0, self.width() - left_margin - right_margin)
+        top_plot = QRectF(left_margin, top_margin, plot_width, top_height)
+        bottom_plot = QRectF(
+            left_margin,
+            top_plot.bottom() + plot_gap,
+            plot_width,
+            bottom_height,
+        )
+
+        def map_xy(x_m, y_m):
+            return QPointF(
+                top_plot.left() + x_m / x_max_m * top_plot.width(),
+                top_plot.bottom() - y_m / y_max_m * top_plot.height(),
+            )
+
+        def map_xz(x_m, z_m):
+            left_positive_z_m = -z_m
+            return QPointF(
+                bottom_plot.left() + x_m / x_max_m * bottom_plot.width(),
+                bottom_plot.center().y()
+                - (left_positive_z_m / z_extent_m)
+                * bottom_plot.height()
+                / 2.0,
+            )
+
+        tick_font = painter.font()
+        tick_font.setPointSize(8)
+        painter.setFont(tick_font)
+        for plot in (top_plot, bottom_plot):
+            painter.setPen(QPen(QColor("#c5cdd4"), 1.0))
+            painter.setBrush(QBrush(QColor("#fbfcfd")))
+            painter.drawRect(plot)
+
+        x_step = (
+            2.0
+            if x_max_m <= 20.0
+            else 5.0
+            if x_max_m <= 60.0
+            else 10.0
+            if x_max_m <= 120.0
+            else 20.0
+        )
+        x_tick = 0.0
+        while x_tick <= x_max_m + 1e-8:
+            for plot in (top_plot, bottom_plot):
+                tick_x = plot.left() + x_tick / x_max_m * plot.width()
+                painter.setPen(QPen(QColor("#e4e9ed"), 1.0))
+                painter.drawLine(
+                    QPointF(tick_x, plot.top()),
+                    QPointF(tick_x, plot.bottom()),
+                )
+            tick_x = top_plot.left() + x_tick / x_max_m * top_plot.width()
+            painter.setPen(QPen(QColor("#47525c")))
+            painter.drawText(
+                QRectF(tick_x - 22.0, bottom_plot.bottom() + 4.0, 44.0, 17.0),
+                Qt.AlignmentFlag.AlignCenter,
+                f"{x_tick:.0f}",
+            )
+            x_tick += x_step
+
+        y_step = self._nice_tick_step(y_max_m)
+        y_tick = 0.0
+        while y_tick <= y_max_m + 1e-8:
+            point_y = map_xy(0.0, y_tick).y()
+            painter.setPen(
+                QPen(
+                    QColor("#b6c0c8") if y_tick == 0.0 else QColor("#e4e9ed"),
+                    1.0,
+                )
+            )
+            painter.drawLine(
+                QPointF(top_plot.left(), point_y),
+                QPointF(top_plot.right(), point_y),
+            )
+            painter.setPen(QPen(QColor("#47525c")))
+            painter.drawText(
+                QRectF(20.0, point_y - 9.0, 45.0, 18.0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{y_tick:.1f}".rstrip("0").rstrip("."),
+            )
+            y_tick += y_step
+
+        for z_tick in (5.0, 2.5, 0.0, -2.5, -5.0):
+            point_z = map_xz(0.0, z_tick).y()
+            is_centerline = abs(z_tick) < 1e-8
+            painter.setPen(
+                QPen(
+                    QColor("#8a969f") if is_centerline else QColor("#e4e9ed"),
+                    1.6 if is_centerline else 1.0,
+                )
+            )
+            painter.drawLine(
+                QPointF(bottom_plot.left(), point_z),
+                QPointF(bottom_plot.right(), point_z),
+            )
+            painter.setPen(QPen(QColor("#47525c")))
+            tick_label = "0 m" if is_centerline else f"{z_tick:+.1f} m"
+            painter.drawText(
+                QRectF(5.0, point_z - 9.0, 62.0, 18.0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                tick_label,
+            )
+
+        painter.save()
+        painter.setClipRect(top_plot)
+        side_path = QPainterPath()
+        side_points = [map_xy(x, y) for x, y, _ in visible_trajectory]
+        side_path.moveTo(side_points[0])
+        for point in side_points[1:]:
+            side_path.lineTo(point)
+        painter.setPen(QPen(QColor("#1976d2"), 2.0))
+        painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+        painter.drawPath(side_path)
+        painter.setPen(QPen(QColor("#ffffff"), 0.8))
+        painter.setBrush(QBrush(QColor("#0d47a1")))
+        for x_m, y_m, _ in visible_samples:
+            painter.drawEllipse(map_xy(x_m, y_m), 2.1, 2.1)
+        painter.setPen(QPen(QColor("#d32f2f"), 2.2))
+        painter.drawLine(
+            map_xy(target_distance_m, 0.0),
+            map_xy(target_distance_m, 1.5),
+        )
+        painter.restore()
+
+        painter.save()
+        painter.setClipRect(bottom_plot)
+        lateral_path = QPainterPath()
+        lateral_points = [map_xz(x, z) for x, _, z in visible_trajectory]
+        lateral_path.moveTo(lateral_points[0])
+        for point in lateral_points[1:]:
+            lateral_path.lineTo(point)
+        painter.setPen(QPen(QColor("#00897b"), 2.0))
+        painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+        painter.drawPath(lateral_path)
+        painter.setPen(QPen(QColor("#ffffff"), 0.8))
+        painter.setBrush(QBrush(QColor("#00695c")))
+        for x_m, _, z_m in visible_samples:
+            painter.drawEllipse(map_xz(x_m, z_m), 2.1, 2.1)
+        target_x = bottom_plot.left() + target_distance_m / x_max_m * bottom_plot.width()
+        painter.setPen(QPen(QColor("#d32f2f"), 1.5, Qt.PenStyle.DashLine))
+        painter.drawLine(
+            QPointF(target_x, bottom_plot.top()),
+            QPointF(target_x, bottom_plot.bottom()),
+        )
+        target_width_m = float(
+            data.get("target_width_m", BOARD_SIZE_CM / 100.0)
+        )
+        target_face_top = map_xz(target_distance_m, target_width_m / 2.0)
+        target_face_bottom = map_xz(target_distance_m, -target_width_m / 2.0)
+        painter.setPen(QPen(QColor("#d4a017"), 5.0))
+        painter.drawLine(target_face_top, target_face_bottom)
+        painter.setPen(QPen(QColor("#d32f2f"), 2.0))
+        painter.drawLine(target_face_top, target_face_bottom)
+        painter.setPen(QPen(QColor("#34404a")))
+        painter.drawText(
+            QRectF(
+                bottom_plot.left() + 5.0,
+                bottom_plot.top() + 3.0,
+                80.0,
+                14.0,
+            ),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop,
+            "Left (+)",
+        )
+        painter.drawText(
+            QRectF(
+                bottom_plot.left() + 5.0,
+                bottom_plot.bottom() - 17.0,
+                80.0,
+                14.0,
+            ),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
+            "Right (-)",
+        )
+        painter.restore()
+
+        title_font = painter.font()
+        title_font.setPointSize(9)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(QPen(QColor("#34404a")))
+        painter.drawText(
+            QRectF(top_plot.left(), 6.0, top_plot.width(), 18.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "X-Y Side Profile",
+        )
+        painter.drawText(
+            QRectF(bottom_plot.left(), top_plot.bottom() + 22.0, bottom_plot.width(), 18.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "X-Z Top-Down View",
+        )
+        painter.drawText(
+            QRectF(bottom_plot.left(), self.height() - 22.0, bottom_plot.width(), 18.0),
+            Qt.AlignmentFlag.AlignCenter,
+            "Distance X (m)",
+        )
+        painter.save()
+        painter.translate(17.0, top_plot.center().y())
+        painter.rotate(-90.0)
+        painter.drawText(
+            QRectF(-top_plot.height() / 2.0, -9.0, top_plot.height(), 18.0),
+            Qt.AlignmentFlag.AlignCenter,
+            "Height Y (m)",
+        )
+        painter.restore()
+        painter.save()
+        painter.translate(17.0, bottom_plot.center().y())
+        painter.rotate(-90.0)
+        painter.drawText(
+            QRectF(-bottom_plot.height() / 2.0, -9.0, bottom_plot.height(), 18.0),
+            Qt.AlignmentFlag.AlignCenter,
+            "Lateral Z (m)",
+        )
+        painter.restore()
+        painter.end()
+
+
+class TrajectoryGraphsDialog(QDialog):
     def __init__(self, target_window):
-        super().__init__(target_window, Qt.WindowType.Window)
+        super().__init__(target_window)
         self.target_window = target_window
-        self.setWindowTitle("X-Y Arrow Trajectory")
-        self.setMinimumSize(900, 400)
-        self.resize(1050, 480)
+        self.setWindowTitle("XY / XZ Arrow Trajectories")
+        self.setMinimumSize(900, 680)
+        self.resize(1050, 760)
 
         controls = QHBoxLayout()
         controls.addWidget(QLabel("View behind target:"))
@@ -904,7 +1360,7 @@ class TrajectoryGraphWindow(QWidget):
             self.metric_labels[key] = label
             metrics_layout.addWidget(label, 1)
 
-        self.graph_canvas = TrajectoryGraphCanvas()
+        self.graph_canvas = CombinedTrajectoryGraphCanvas()
         layout = QVBoxLayout()
         layout.addLayout(controls)
         layout.addLayout(metrics_layout)
@@ -918,8 +1374,10 @@ class TrajectoryGraphWindow(QWidget):
         )
         self.refresh()
 
-    def refresh(self):
-        self.graph_data = self.target_window._get_trajectory_graph_data()
+    def refresh(self, use_current_conditions=False):
+        self.graph_data = self.target_window._get_trajectory_graph_data(
+            use_current_conditions=use_current_conditions
+        )
         telemetry = self.graph_data
         self.metric_labels["launch"].setText(
             f"Launch\n{telemetry['v0_mps']:.1f} m/s · "
@@ -953,15 +1411,25 @@ class TrajectoryGraphWindow(QWidget):
             self._update_graph()
 
 
+TrajectoryGraphWindow = TrajectoryGraphsDialog
+
+
 class TargetShootingWindow(QWidget):
-    def __init__(self, arrow_window=None):
+    def __init__(self, arrow_window=None, arrow_data=None):
         super().__init__()
         self.setWindowTitle("Target & Shooting Simulator")
         self.arrow_window = arrow_window
+        self.default_arrow_data = create_default_arrow_configuration()
+        self.arrow_data = {
+            **self.default_arrow_data,
+            **(arrow_data if isinstance(arrow_data, dict) else {}),
+        }
         self.temporary_arrow_record = None
         self.temporary_arrow_window = None
         self.last_shot = None
         self.trajectory_graph_window = None
+        self.wind_speed_mps = 0.0
+        self.wind_clock_hour = 12
         self.shot_history = []
         self.total_score = 0
         self._setup_form = None
@@ -1053,11 +1521,19 @@ class TargetShootingWindow(QWidget):
         self.draw_weight_spin.valueChanged.connect(
             self._update_library_energy_preview
         )
+        self.draw_weight_spin.valueChanged.connect(self._refresh_spine_preview)
         self.custom_brace_spin.valueChanged.connect(
             self._update_library_energy_preview
         )
         self.custom_draw_length_spin.valueChanged.connect(
             self._update_library_energy_preview
+        )
+        self.custom_draw_length_spin.valueChanged.connect(
+            self._refresh_spine_preview
+        )
+        self.center_offset_spin.valueChanged.connect(self._refresh_spine_preview)
+        self.center_offset_direction.currentTextChanged.connect(
+            self._refresh_spine_preview
         )
         self.distance_spin.valueChanged.connect(self._handle_distance_change)
         self.vertical_aim_spin.valueChanged.connect(self._update_angle_readouts)
@@ -1131,13 +1607,24 @@ class TargetShootingWindow(QWidget):
         live_sight_group.setLayout(live_sight_layout)
 
         self.target_canvas = TargetCanvas()
-        self.trajectory_graph_button = QPushButton("Open X-Y Trajectory Graph")
+        self.add_wind_button = QPushButton("Add Wind")
+        self.add_wind_button.clicked.connect(self.open_wind_dialog)
+        self.wind_status_label = QLabel("Wind: Off")
+        self.wind_status_label.setMinimumWidth(130)
+        self.trajectory_graph_button = QPushButton("Open Graphs")
         self.trajectory_graph_button.setStyleSheet(
             "QPushButton { background-color: #1565c0; color: white; "
             "font-weight: bold; padding: 9px 14px; border: none; border-radius: 4px; }"
             "QPushButton:hover { background-color: #0d47a1; }"
         )
         self.trajectory_graph_button.clicked.connect(self.open_trajectory_graph)
+        flight_actions = QWidget()
+        flight_actions_layout = QHBoxLayout(flight_actions)
+        flight_actions_layout.setContentsMargins(0, 0, 0, 0)
+        flight_actions_layout.addWidget(self.add_wind_button)
+        flight_actions_layout.addWidget(self.wind_status_label)
+        flight_actions_layout.addStretch()
+        flight_actions_layout.addWidget(self.trajectory_graph_button)
         self.shots_counter_label = QLabel()
         self.total_score_label = QLabel()
         self.new_round_button = QPushButton("New Round (Reset)")
@@ -1159,7 +1646,7 @@ class TargetShootingWindow(QWidget):
         left_layout.addWidget(setup_group)
         left_layout.addWidget(self.shoot_button)
         left_layout.addWidget(results_group)
-        left_layout.addWidget(self.trajectory_graph_button)
+        left_layout.addWidget(flight_actions)
         left_layout.addStretch()
 
         right_layout = QVBoxLayout()
@@ -1176,6 +1663,10 @@ class TargetShootingWindow(QWidget):
         self.reload_gear_libraries()
         self._on_bow_selection_changed()
         self._on_arrow_selection_changed()
+
+    def showEvent(self, event):
+        self._refresh_spine_preview()
+        super().showEvent(event)
         self._update_round_controls()
 
     def _read_library_records(self, path: Path, label: str) -> list[dict]:
@@ -1215,8 +1706,7 @@ class TargetShootingWindow(QWidget):
         total_weight_g = record.get("total_weight_g", record.get("total_mass_g", 0.0))
         return (
             f"{record.get('name', 'Unnamed Arrow')} "
-            f"(spine {float(record.get('spine', 0.0)):.0f}, "
-            f"{float(total_weight_g):.1f} g, "
+            f"({float(total_weight_g):.1f} g, "
             f"{float(record.get('point_weight_grains', 0.0)):.0f} gr point)"
         )
 
@@ -1241,11 +1731,10 @@ class TargetShootingWindow(QWidget):
             and "virtual_limb_mass_g" in record
         ]
         arrow_records = [
-            record
+            recalculate_arrow_record(record)
             for record in arrow_records
             if record.get("name")
             and record.get("material_key") in ARROW_MATERIALS
-            and "spine" in record
             and "point_weight_grains" in record
             and ("total_weight_g" in record or "total_mass_g" in record)
             and ("shaft_length_cm" in record or "length_cm" in record)
@@ -1310,6 +1799,36 @@ class TargetShootingWindow(QWidget):
         record = self.arrow_select_combo.currentData()
         return record if isinstance(record, dict) else None
 
+    def select_saved_bow(self, bow_record) -> bool:
+        for index in range(self.bow_select_combo.count()):
+            record = self.bow_select_combo.itemData(index)
+            if (
+                isinstance(record, dict)
+                and (
+                    record == bow_record
+                    if isinstance(bow_record, dict)
+                    else record.get("name") == bow_record
+                )
+            ):
+                self.bow_select_combo.setCurrentIndex(index)
+                return True
+        return False
+
+    def select_saved_arrow(self, arrow_record) -> bool:
+        for index in range(self.arrow_select_combo.count()):
+            record = self.arrow_select_combo.itemData(index)
+            if (
+                isinstance(record, dict)
+                and (
+                    record == arrow_record
+                    if isinstance(arrow_record, dict)
+                    else record.get("name") == arrow_record
+                )
+            ):
+                self.arrow_select_combo.setCurrentIndex(index)
+                return True
+        return False
+
     def _on_bow_selection_changed(self, *_):
         record = self._selected_bow_record()
         is_custom = record is None
@@ -1346,6 +1865,7 @@ class TargetShootingWindow(QWidget):
                 f'{float(record.get("off_center_mm", 0.0)):.1f} mm'
             )
         self._update_library_energy_preview()
+        self._refresh_spine_preview()
 
     def _on_arrow_selection_changed(self, *_):
         is_temporary = (
@@ -1362,6 +1882,7 @@ class TargetShootingWindow(QWidget):
         self.configure_temp_arrow_button.setVisible(is_temporary)
         self._update_library_energy_preview()
         self._update_round_controls()
+        self._refresh_spine_preview()
 
     def _selected_arrow_mass_kg(self) -> float:
         arrow_record = self._selected_arrow_record()
@@ -1406,24 +1927,7 @@ class TargetShootingWindow(QWidget):
         }
 
     def _saved_bow_arrow_energy(self, bow_record: dict, arrow_mass_kg: float) -> float:
-        stored_energy_j = float(bow_record["stored_energy_j"])
-        virtual_mass_kg = float(bow_record["virtual_limb_mass_g"]) / 1000.0
-        material = BOW_MATERIALS.get(bow_record.get("material_key"))
-        if (
-            material is None
-            or not math.isfinite(stored_energy_j)
-            or stored_energy_j < 0.0
-            or not math.isfinite(virtual_mass_kg)
-            or virtual_mass_kg < 0.0
-            or not math.isfinite(arrow_mass_kg)
-            or arrow_mass_kg <= 0.0
-        ):
-            raise ValueError("Saved bow or arrow contains invalid energy or mass data.")
-        return (
-            material["elastic_recovery_eff"]
-            * stored_energy_j
-            * (arrow_mass_kg / (arrow_mass_kg + virtual_mass_kg))
-        )
+        return saved_bow_arrow_energy(bow_record, arrow_mass_kg)
 
     def _update_library_energy_preview(self, *_):
         bow_record = self._selected_bow_record()
@@ -1482,10 +1986,6 @@ class TargetShootingWindow(QWidget):
         self.change_arrow_button.setEnabled(
             can_change_arrow and self.arrow_window is not None
         )
-        if self.arrow_window is not None:
-            self.arrow_window.set_editing_locked(
-                1 <= shots_fired < MAX_SHOTS
-            )
         is_temporary = (
             self.arrow_select_combo.currentData() == TEMPORARY_ARROW_ENTRY
         )
@@ -1515,7 +2015,6 @@ class TargetShootingWindow(QWidget):
         if self.arrow_window is None:
             return
         self.start_new_round()
-        self.arrow_window.set_editing_locked(False)
         self.arrow_window.show()
         self.arrow_window.raise_()
         self.arrow_window.activateWindow()
@@ -1606,11 +2105,33 @@ class TargetShootingWindow(QWidget):
 
     def open_trajectory_graph(self):
         if self.trajectory_graph_window is None:
-            self.trajectory_graph_window = TrajectoryGraphWindow(self)
+            self.trajectory_graph_window = TrajectoryGraphsDialog(self)
         self.trajectory_graph_window.refresh()
         self.trajectory_graph_window.show()
         self.trajectory_graph_window.raise_()
         self.trajectory_graph_window.activateWindow()
+
+    def open_wind_dialog(self):
+        dialog = WindDialog(
+            speed_mps=self.wind_speed_mps,
+            clock_hour=self.wind_clock_hour,
+            parent=self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.wind_speed_mps = dialog.speed_spin.value()
+        self.wind_clock_hour = dialog.wind_rose.selected_hour
+        self.wind_status_label.setText(
+            "Wind: Off"
+            if self.wind_speed_mps <= 0.0
+            else f"Wind: {self.wind_speed_mps:.1f} m/s @ "
+            f"{self.wind_clock_hour}:00"
+        )
+        if (
+            self.trajectory_graph_window is not None
+            and self.trajectory_graph_window.isVisible()
+        ):
+            self.trajectory_graph_window.refresh(use_current_conditions=True)
 
     @staticmethod
     def _spin_box(minimum, maximum, value, step, suffix):
@@ -1743,8 +2264,12 @@ class TargetShootingWindow(QWidget):
             and self.arrow_select_combo.currentData() == TEMPORARY_ARROW_ENTRY
         ):
             arrow_record = self.temporary_arrow_record
-        if arrow_record is None:
-            return None
+        complete_arrow_record = dict(self.default_arrow_data)
+        if isinstance(self.arrow_data, dict):
+            complete_arrow_record.update(self.arrow_data)
+        if isinstance(arrow_record, dict):
+            complete_arrow_record.update(arrow_record)
+        arrow_record = complete_arrow_record
 
         material_key = arrow_record["material_key"]
         material = get_arrow_material(material_key)
@@ -1809,7 +2334,7 @@ class TargetShootingWindow(QWidget):
                 * (fletch_length_in / 2.0)
             )
             / total_mass_grains
-            - 0.5
+            - length_in / 2.0
         ) / length_in * 100.0
         return {
             "name": arrow_record["name"],
@@ -1820,6 +2345,7 @@ class TargetShootingWindow(QWidget):
             "point_weight_grains": float(arrow_record["point_weight_grains"]),
             "total_mass_kg": total_mass_g / 1000.0,
             "total_mass_g": total_mass_g,
+            "total_mass_grains": total_mass_grains,
             "cd_total": properties["cd_total"],
             "frontal_area_m2": properties["frontal_area_m2"],
             "fletch_cd": properties["fletch_cd"],
@@ -1829,10 +2355,56 @@ class TargetShootingWindow(QWidget):
             "foc_percent": float(
                 arrow_record.get("foc_percent", calculated_foc)
             ),
-            "static_spine": float(
-                arrow_record.get("static_spine", arrow_record["spine"])
-            ),
         }
+
+    @staticmethod
+    def _calculate_spine_tuning(
+        arrow: dict,
+        bow_draw_weight_lbs: float,
+        bow_draw_length_inches: float,
+        center_offset_mm: float,
+    ) -> tuple[dict, dict]:
+        spine = calculate_static_spine(
+            material_key=arrow["material_key"],
+            outer_diameter_mm=arrow["outer_diameter_mm"],
+            wall_thickness_mm=arrow["wall_thickness_mm"],
+        )
+        tuning = evaluate_spine_and_centershot(
+            static_spine=spine["static_spine"],
+            arrow_length_cm=arrow["length_cm"],
+            point_weight_grains=arrow["point_weight_grains"],
+            center_offset_mm=center_offset_mm,
+            bow_draw_weight_lbs=bow_draw_weight_lbs,
+            draw_length_inches=bow_draw_length_inches,
+        )
+        return spine, tuning
+
+    def _refresh_spine_preview(self, *_):
+        arrow = self._get_arrow_inputs()
+        bow_record = self._selected_bow_record()
+        if bow_record is None:
+            bow_draw_weight_lbs = self.draw_weight_spin.value()
+            bow_draw_length_inches = self.custom_draw_length_spin.value()
+            center_offset_mm = self._signed_center_offset_mm()
+        else:
+            bow_draw_weight_lbs = float(bow_record["draw_weight_lbs"])
+            _, bow_draw_length_inches, _ = self._saved_bow_power_stroke(
+                bow_record
+            )
+            center_offset_mm = float(bow_record.get("off_center_mm", 0.0))
+
+        spine, tuning = self._calculate_spine_tuning(
+            arrow,
+            bow_draw_weight_lbs,
+            bow_draw_length_inches,
+            center_offset_mm,
+        )
+        self.static_spine_label.setText(f'{spine["static_spine"]:.0f}')
+        self.dynamic_spine_label.setText(f'{tuning["dynamic_spine"]:.0f}')
+        self.recommended_spine_label.setText(
+            f'{tuning["recommended_spine"]:.0f}'
+        )
+        self.tuning_label.setText(f'<b>{tuning["tuning_status"]}</b>')
 
     @staticmethod
     def _score_impact(dx_cm, dy_cm):
@@ -1861,6 +2433,7 @@ class TargetShootingWindow(QWidget):
         arrow = self._get_arrow_inputs()
         if arrow is None:
             return None
+        default_arrow = self.default_arrow_data
         distance_m = self.distance_spin.value()
         bow_record = self._selected_bow_record()
         if bow_record is None:
@@ -1886,10 +2459,7 @@ class TargetShootingWindow(QWidget):
         if bow_record is None:
             center_offset_mm = self._signed_center_offset_mm()
         else:
-            center_offset_mm = (
-                float(bow_record.get("off_center_mm", 0.0))
-                + arrow["outer_diameter_mm"] / 2.0
-            )
+            center_offset_mm = float(bow_record.get("off_center_mm", 0.0))
 
         elevation_angle_rad = math.atan2(
             aim_vertical_cm / 100.0,
@@ -1900,20 +2470,11 @@ class TargetShootingWindow(QWidget):
             distance_m,
         )
 
-        spine = calculate_static_spine(
-            material_key=arrow["material_key"],
-            outer_diameter_mm=arrow["outer_diameter_mm"],
-            wall_thickness_mm=arrow["wall_thickness_mm"],
-        )
-        if arrow.get("static_spine") is not None:
-            spine["static_spine"] = arrow["static_spine"]
-        tuning = evaluate_spine_and_centershot(
-            static_spine=spine["static_spine"],
-            arrow_length_cm=arrow["length_cm"],
-            point_weight_grains=arrow["point_weight_grains"],
-            center_offset_mm=center_offset_mm,
-            bow_draw_weight_lbs=bow_draw_weight_lbs,
-            draw_length_inches=bow_draw_length_inches,
+        spine, tuning = self._calculate_spine_tuning(
+            arrow,
+            bow_draw_weight_lbs,
+            bow_draw_length_inches,
+            center_offset_mm,
         )
         arrow_energy_j = (
             self._saved_bow_arrow_energy(bow_record, arrow["total_mass_kg"])
@@ -1923,6 +2484,7 @@ class TargetShootingWindow(QWidget):
         launch_speed = compute_launch_velocity(
             arrow_energy_joules=arrow_energy_j,
             arrow_mass_kg=arrow["total_mass_kg"],
+            spine_diff=tuning["spine_diff"],
         )
         total_lateral_angle_rad = (
             horizontal_aim_angle_rad + tuning["lateral_angle_rad"]
@@ -1931,11 +2493,36 @@ class TargetShootingWindow(QWidget):
             v0_mps=launch_speed,
             launch_angle_deg=math.degrees(elevation_angle_rad),
             launch_height_m=release_height_m,
-            arrow_mass_kg=arrow["total_mass_kg"],
-            cd_total=arrow["cd_total"],
-            frontal_area_m2=arrow["frontal_area_m2"],
+            arrow_mass_kg=arrow.get(
+                "total_mass_kg", default_arrow["total_mass_kg"]
+            ),
+            cd_total=arrow.get("cd_total", default_arrow["cd_total"]),
+            frontal_area_m2=arrow.get(
+                "frontal_area_m2", default_arrow["frontal_area_m2"]
+            ),
             lateral_angle_rad=total_lateral_angle_rad,
             target_distance_m=distance_m,
+            wind_speed_mps=self.wind_speed_mps,
+            wind_clock_hour=self.wind_clock_hour,
+            shaft_length_m=arrow.get(
+                "length_cm", default_arrow["length_cm"]
+            ) / 100.0,
+            shaft_outer_diameter_m=arrow.get(
+                "outer_diameter_mm", default_arrow["outer_diameter_mm"]
+            ) / 1000.0,
+            fletch_side_area_m2=(
+                1.5
+                * arrow.get(
+                    "fletching_length_in",
+                    default_arrow["fletching_length_in"],
+                )
+                * 0.0254
+                * arrow.get(
+                    "fletching_height_in",
+                    default_arrow["fletching_height_in"],
+                )
+                * 0.0254
+            ),
         )
         return {
             "arrow": arrow,
@@ -1953,6 +2540,8 @@ class TargetShootingWindow(QWidget):
             "elevation_angle_rad": elevation_angle_rad,
             "horizontal_aim_angle_rad": horizontal_aim_angle_rad,
             "total_lateral_angle_rad": total_lateral_angle_rad,
+            "wind_speed_mps": self.wind_speed_mps,
+            "wind_clock_hour": self.wind_clock_hour,
             "spine": spine,
             "tuning": tuning,
             "launch_speed": launch_speed,
@@ -2003,8 +2592,8 @@ class TargetShootingWindow(QWidget):
             "energy_lost_to_drag_percent": energy_lost_to_drag_percent,
         }
 
-    def _get_trajectory_graph_data(self):
-        if self.last_shot is not None:
+    def _get_trajectory_graph_data(self, use_current_conditions=False):
+        if self.last_shot is not None and not use_current_conditions:
             return self.last_shot
         simulation = self._simulate_current_flight()
         telemetry = self._calculate_flight_telemetry(
@@ -2016,6 +2605,7 @@ class TargetShootingWindow(QWidget):
             **simulation["flight"],
             **telemetry,
             "target_distance_m": simulation["distance_m"],
+            "target_width_m": BOARD_SIZE_CM / 100.0,
             "release_height_m": simulation["release_height_m"],
         }
 
@@ -2035,7 +2625,6 @@ class TargetShootingWindow(QWidget):
         center_offset_mm = simulation["center_offset_mm"]
         elevation_angle_rad = simulation["elevation_angle_rad"]
         horizontal_aim_angle_rad = simulation["horizontal_aim_angle_rad"]
-        total_lateral_angle_rad = simulation["total_lateral_angle_rad"]
         spine = simulation["spine"]
         tuning = simulation["tuning"]
         launch_speed = simulation["launch_speed"]
@@ -2047,6 +2636,7 @@ class TargetShootingWindow(QWidget):
             bow_draw_weight_lbs=simulation["bow_draw_weight_lbs"],
             v0_mps=launch_speed,
             foc_percent=arrow["foc_percent"],
+            arrow_mass_grains=arrow["total_mass_grains"],
         )
         sigma_cm = distance_m * dispersion["sigma_rad"] * 100.0
         group_radius_90_cm = distance_m * dispersion["r90_rad"] * 100.0
@@ -2058,6 +2648,11 @@ class TargetShootingWindow(QWidget):
 
         diagnostics = []
         recommendations = []
+        gpp = arrow["total_mass_grains"] / simulation["bow_draw_weight_lbs"]
+        if gpp < 8.0:
+            diagnostics.append(
+                f"Light arrow: low GPP ({gpp:.1f} gr/lb) may increase launch oscillation and dispersion."
+            )
         impact = None
         score = 0
         in_bounds = False
@@ -2072,9 +2667,7 @@ class TargetShootingWindow(QWidget):
 
         if flight["range_m"] < distance_m or flight["target_hit_y_m"] is None:
             before_distance_m = max(0.0, distance_m - flight["range_m"])
-            landing_x_cm = (
-                flight["range_m"] * math.tan(total_lateral_angle_rad) * 100.0
-            )
+            landing_x_cm = flight["lateral_drift_m"] * 100.0
             landing_y_cm = -TARGET_CENTER_HEIGHT_M * 100.0
             diagnostics.append(
                 f"Landed on the ground {before_distance_m:.2f} m BEFORE the target "

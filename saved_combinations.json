@@ -1,0 +1,211 @@
+[
+  {
+    "label": "fruti 69 + ash833.4",
+    "bow": {
+      "backing_key": "None (Self-Bow)",
+      "belly_key": "None (Wood Belly)",
+      "bow_efficiency_pct": 66.0,
+      "brace_height_cm": 15.2,
+      "draw_length_inches": 28.2,
+      "draw_weight_lbs": 69.34,
+      "energy_to_arrow_j": 75.11,
+      "id": "37aaa6bf16044359be2efaba01398f75",
+      "material_key": "Apple",
+      "max_stress_ratio_pct": 92.7,
+      "name": "fruti 69",
+      "ntn_length_cm": 170.0,
+      "off_center_mm": 22.0,
+      "recurve_angle_deg": 0.0,
+      "recurve_len_cm": 0.0,
+      "riser_length_cm": 0.0,
+      "stored_energy_j": 113.8,
+      "style_key": "Short Plains (Comanche)",
+      "user_stations": [
+        {
+          "s_cm": 0.0,
+          "thickness_mm": 24.0,
+          "width_mm": 44.0
+        },
+        {
+          "s_cm": 10.0,
+          "thickness_mm": 18.4,
+          "width_mm": 48.1
+        },
+        {
+          "s_cm": 20.0,
+          "thickness_mm": 17.3,
+          "width_mm": 45.7
+        },
+        {
+          "s_cm": 30.0,
+          "thickness_mm": 16.9,
+          "width_mm": 39.8
+        },
+        {
+          "s_cm": 40.0,
+          "thickness_mm": 16.4,
+          "width_mm": 34.9
+        },
+        {
+          "s_cm": 50.0,
+          "thickness_mm": 15.6,
+          "width_mm": 29.4
+        },
+        {
+          "s_cm": 60.0,
+          "thickness_mm": 14.5,
+          "width_mm": 25.5
+        },
+        {
+          "s_cm": 70.0,
+          "thickness_mm": 13.9,
+          "width_mm": 20.1
+        },
+        {
+          "s_cm": 80.0,
+          "thickness_mm": 13.3,
+          "width_mm": 15.7
+        },
+        {
+          "s_cm": 85.0,
+          "thickness_mm": 13.0,
+          "width_mm": 13.0
+        }
+      ],
+      "virtual_limb_mass_g": 10.91
+    },
+    "arrow": {
+      "name": "ash",
+      "spine": 357.72395364545446,
+      "static_spine": 357.72395364545446,
+      "dynamic_spine": 403.79976708911386,
+      "total_weight_g": 54.00067039443981,
+      "total_weight_grains": 833.3576993672644,
+      "total_mass_g": 54.00067039443981,
+      "total_mass_grains": 833.3576993672644,
+      "total_mass_kg": 0.05400067039443981,
+      "point_weight_grains": 150.0,
+      "shaft_length_cm": 80.0,
+      "length_cm": 80.0,
+      "shaft_diameter_mm": 10.0,
+      "outer_diameter_mm": 10.0,
+      "material_key": "Ash",
+      "wall_thickness_mm": null,
+      "fletching_type": "XL",
+      "fletch_key": "XL",
+      "fletching_label": "XL (6.0\" × 1.00\" - Flu-Flu)",
+      "fletching_length_in": 6.0,
+      "fletching_height_in": 1.0,
+      "fletching_helix_angle_deg": 0.0,
+      "fletching_weight_grains": 24.0,
+      "fletch_cd": 1.2160000000000002,
+      "cd_total": 1.9460000000000002,
+      "frontal_area_m2": 7.853981633974483e-05,
+      "shaft_mass_g": 42.72566008882119,
+      "shaft_mass_grains": 659.3576993672644,
+      "gpi": 20.934606954910645,
+      "foc_percent": 7.834090937129276,
+      "id": "2845c5aeeaba4095996eca56bdfb392e",
+      "ei_nm2": 7.117670855789375
+    }
+  },
+  {
+    "label": "tutti small + bamboo for small tut",
+    "bow": {
+      "backing_key": "None (Self-Bow)",
+      "belly_key": "Heat-Treated Belly",
+      "bow_efficiency_pct": 73.09,
+      "brace_height_cm": 12.4,
+      "draw_length_inches": 20.38,
+      "draw_weight_lbs": 62.28,
+      "energy_to_arrow_j": 58.02,
+      "id": "8641c4bfc33147609a14a6e778c48317",
+      "material_key": "Red Mulberry",
+      "max_stress_ratio_pct": 85.5,
+      "name": "tutti small",
+      "ntn_length_cm": 130.0,
+      "off_center_mm": 22.5,
+      "recurve_angle_deg": 0.0,
+      "recurve_len_cm": 0.0,
+      "riser_length_cm": 0.0,
+      "stored_energy_j": 79.38,
+      "style_key": "Short Plains (Comanche)",
+      "user_stations": [
+        {
+          "s_cm": 0.0,
+          "thickness_mm": 16.5,
+          "width_mm": 45.0
+        },
+        {
+          "s_cm": 10.0,
+          "thickness_mm": 15.7,
+          "width_mm": 42.5
+        },
+        {
+          "s_cm": 20.0,
+          "thickness_mm": 15.0,
+          "width_mm": 40.6
+        },
+        {
+          "s_cm": 30.0,
+          "thickness_mm": 14.2,
+          "width_mm": 36.6
+        },
+        {
+          "s_cm": 40.0,
+          "thickness_mm": 13.4,
+          "width_mm": 33.2
+        },
+        {
+          "s_cm": 50.0,
+          "thickness_mm": 13.2,
+          "width_mm": 26.2
+        },
+        {
+          "s_cm": 60.0,
+          "thickness_mm": 11.9,
+          "width_mm": 14.7
+        },
+        {
+          "s_cm": 65.0,
+          "thickness_mm": 10.0,
+          "width_mm": 10.0
+        }
+      ],
+      "virtual_limb_mass_g": 8.17
+    },
+    "arrow": {
+      "name": "bamboo for small tut",
+      "spine": 472.61157457149073,
+      "static_spine": 472.61157457149073,
+      "dynamic_spine": 505.3078869438729,
+      "total_weight_g": 32.20338905672155,
+      "total_weight_grains": 496.9742416179648,
+      "total_mass_g": 32.20338905672155,
+      "total_mass_grains": 496.9742416179648,
+      "total_mass_kg": 0.03220338905672155,
+      "point_weight_grains": 125.0,
+      "shaft_length_cm": 80.0,
+      "length_cm": 80.0,
+      "shaft_diameter_mm": 8.5,
+      "outer_diameter_mm": 8.5,
+      "material_key": "Bamboo",
+      "wall_thickness_mm": 2.3,
+      "fletching_type": "L",
+      "fletch_key": "L",
+      "fletching_label": "L (5.0\" × 0.80\" - Heavy)",
+      "fletching_length_in": 5.0,
+      "fletching_height_in": 0.8,
+      "fletching_helix_angle_deg": 0.0,
+      "fletching_weight_grains": 18.0,
+      "fletch_cd": 1.195847750865052,
+      "cd_total": 2.0105536332179934,
+      "frontal_area_m2": 5.674501730546565e-05,
+      "shaft_mass_g": 22.937144954977512,
+      "shaft_mass_grains": 353.9742416179648,
+      "gpi": 11.238682171370384,
+      "foc_percent": 11.052635207243796,
+      "ei_nm2": 5.387429119967204
+    }
+  }
+]

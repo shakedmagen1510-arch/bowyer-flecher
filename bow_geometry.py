@@ -128,7 +128,7 @@ def compute_exact_cross_section(
         }
 
     if section_type == "Filleted Rectangle (Flatbow/Recurve)":
-        r = min(fillet_radius_m, width_m * 0.45, thickness_m * 0.45)
+        r = min(0.002, 0.49 * min(width_m, thickness_m))
         area_rect = width_m * thickness_m
         ix_rect = (width_m * (thickness_m**3)) / 12.0
 
@@ -217,9 +217,9 @@ def _composite_section_properties(
     glass_modulus_pa = glass_material["youngs_modulus_pa"]
     back_area_m2 = width_m * glass_thickness_m if has_fiberglass_back else 0.0
     belly_area_m2 = width_m * glass_thickness_m if has_fiberglass_belly else 0.0
+
     back_centroid_m = -core_section["c_back_m"] - glass_thickness_m / 2.0
     belly_centroid_m = core_section["c_belly_m"] + glass_thickness_m / 2.0
-
     weighted_area = core_modulus_pa * core_section["area_m2"]
     first_moment = 0.0
     if has_fiberglass_back:
@@ -265,12 +265,76 @@ def _composite_section_properties(
             + glass_thickness_m * (has_fiberglass_back + has_fiberglass_belly)
         ),
         "glass_mass_per_length_kg_m": (
-            glass_material["density_kg_m3"]
-            * width_m
-            * glass_thickness_m
+            glass_material["density_kg_m3"] * width_m * glass_thickness_m
             * (has_fiberglass_back + has_fiberglass_belly)
         ),
     }
+
+
+def local_section_width(
+    y_from_back: float,
+    width_m: float,
+    thickness_m: float,
+    profile: str = "rounded_rect",
+) -> float:
+    """Return exact cross-section width at y from back (0) to belly (thickness)."""
+    w = max(1e-6, float(width_m))
+    t = max(1e-6, float(thickness_m))
+    y = max(0.0, min(t, float(y_from_back)))
+    prof = (profile or "rounded_rect").strip().lower()
+
+    if prof == "stadium" or "stadium" in prof:
+        if w > t:
+            r = t / 2.0
+            dy_center = abs(y - 0.5 * t)
+            if dy_center >= r:
+                return max(0.0, w - 2.0 * r)
+            chord_half = math.sqrt(max(0.0, r * r - dy_center * dy_center))
+            return max(0.0, (w - 2.0 * r) + 2.0 * chord_half)
+        ratio = (y - 0.5 * t) / (0.5 * t)
+        return w * math.sqrt(max(0.0, 1.0 - ratio * ratio))
+
+    if prof == "elliptical":
+        ratio = (y - 0.5 * t) / (0.5 * t)
+        return w * math.sqrt(max(0.0, 1.0 - ratio * ratio))
+
+    if prof == "rectangular":
+        return w
+
+    if prof in ("d_section", "d") or "d-section" in prof:
+        r_belly = 0.5 * w
+        if t > r_belly:
+            h_rect = t - r_belly
+            r_back = min(0.0015, 0.25 * w, 0.45 * h_rect)
+            if y < r_back:
+                dy_back = r_back - y
+                return max(
+                    0.0,
+                    w
+                    - 2.0
+                    * (r_back - math.sqrt(max(0.0, r_back * r_back - dy_back * dy_back))),
+                )
+            if y <= h_rect:
+                return w
+            dy_belly = y - h_rect
+            ratio = min(1.0, dy_belly / r_belly)
+            return w * math.sqrt(max(0.0, 1.0 - ratio * ratio))
+
+        r_circ = (w**2 / (8.0 * t)) + (t / 2.0)
+        circle_center_y = t - r_circ
+        return 2.0 * math.sqrt(
+            max(0.0, r_circ * r_circ - (y - circle_center_y) ** 2)
+        )
+
+    # Default: rounded_rect with 2 mm corner radius.
+    r = min(0.002, 0.49 * min(w, t))
+    if y < r:
+        dy = r - y
+        return max(0.0, (w - 2.0 * r) + 2.0 * math.sqrt(max(0.0, r * r - dy * dy)))
+    if y > t - r:
+        dy = y - (t - r)
+        return max(0.0, (w - 2.0 * r) + 2.0 * math.sqrt(max(0.0, r * r - dy * dy)))
+    return w
 
 
 def compute_unstrung_side_profile(
@@ -278,6 +342,8 @@ def compute_unstrung_side_profile(
     half_len_m: float,
     recurve_len_m: float = 0.0,
     recurve_exit_angle_rad: float = 0.0,
+    initial_reflex_deflex_cm: float = 0.0,
+    initial_reflex_start_m: float = 0.0,
 ) -> dict:
     """
     Evaluate unstrung side-view geometry of the bow back at arc-length s_m from grip center:
@@ -292,40 +358,49 @@ def compute_unstrung_side_profile(
       tangent circular arc of radius R = recurve_len_m / recurve_exit_angle_rad exiting at
       recurve_exit_angle_rad (e.g. 45 deg) at the tip.
     """
-    if recurve_len_m <= 1e-6 or abs(recurve_exit_angle_rad) <= 1e-6:
-        return {
-            "x0_m": s_m,
-            "y0_m": 0.0,
-            "theta0_rad": 0.0,
-            "kappa0_inv_m": 0.0,
-            "is_recurve_arc": False,
-        }
+    has_recurve_arc = recurve_len_m > 1e-6 and abs(recurve_exit_angle_rad) > 1e-6
+    x0 = s_m
+    y0 = 0.0
+    theta0 = 0.0
+    kappa0 = 0.0
+    if has_recurve_arc:
+        s_curve = max(0.0, half_len_m - recurve_len_m)
+        effective_arc_len = half_len_m - s_curve
+        if s_m > s_curve and effective_arc_len > 1e-6:
+            ds_arc = s_m - s_curve
+            kappa0 = recurve_exit_angle_rad / effective_arc_len
+            r_arc = 1.0 / kappa0
+            theta0 = kappa0 * ds_arc
+            x0 = s_curve + r_arc * math.sin(theta0)
+            y0 = r_arc * (1.0 - math.cos(theta0))
 
-    s_curve = max(0.0, half_len_m - recurve_len_m)
-    effective_arc_len = half_len_m - s_curve
-    if s_m <= s_curve or effective_arc_len <= 1e-6:
-        return {
-            "x0_m": s_m,
-            "y0_m": 0.0,
-            "theta0_rad": 0.0,
-            "kappa0_inv_m": 0.0,
-            "is_recurve_arc": False,
-        }
-
-    ds_arc = s_m - s_curve
-    kappa0 = recurve_exit_angle_rad / effective_arc_len
-    r_arc = 1.0 / kappa0
-    theta0 = kappa0 * ds_arc
-
-    x0 = s_curve + r_arc * math.sin(theta0)
-    y0 = r_arc * (1.0 - math.cos(theta0))
+    reflex_tip_m = initial_reflex_deflex_cm / 100.0
+    reflex_start_m = max(0.0, min(half_len_m, initial_reflex_start_m))
+    reflex_span_m = half_len_m - reflex_start_m
+    if abs(reflex_tip_m) > 1e-9 and reflex_span_m > 1e-9:
+        reflex_s_m = max(0.0, s_m - reflex_start_m)
+        reflex_kappa = 2.0 * reflex_tip_m / (reflex_span_m**2)
+        reflex_theta = reflex_kappa * reflex_s_m
+        if abs(reflex_kappa) > 1e-9:
+            reflex_radius = 1.0 / reflex_kappa
+            x_reflex = (
+                reflex_start_m + reflex_radius * math.sin(reflex_theta)
+                if reflex_s_m > 0.0
+                else s_m
+            )
+            x0 += x_reflex - s_m
+            y0 += reflex_radius * (1.0 - math.cos(reflex_theta))
+        if reflex_s_m > 0.0:
+            theta0 += reflex_theta
+            kappa0 += reflex_kappa
 
     return {
         "x0_m": x0,
         "y0_m": y0,
         "theta0_rad": theta0,
         "kappa0_inv_m": kappa0,
-        "is_recurve_arc": True,
+        "is_recurve_arc": has_recurve_arc and recurve_len_m > 1e-6
+        and s_m > max(0.0, half_len_m - recurve_len_m),
     }
 
 
@@ -333,12 +408,25 @@ def generate_station_positions_cm(
     ntn_length_cm: float,
     riser_length_cm: float,
     step_cm: float = 10.0,
+    style_key: str = "",
 ) -> list[float]:
-    """Generate 10-cm station positions along half-bow from riser/center to nock."""
+    """Generate station positions along half-bow from riser/center to nock."""
     half_len_cm = ntn_length_cm / 2.0
     start_cm = max(0.0, riser_length_cm / 2.0)
     if start_cm >= half_len_cm - 1.0:
         raise ValueError("Riser length must be shorter than total bow length.")
+
+    if style_key == "Short Plains (Comanche)" and start_cm == 0.0:
+        positions = [0.0]
+        if half_len_cm > 1e-6:
+            positions.append(round(min(5.0, half_len_cm), 2))
+        cur = 10.0
+        while cur < half_len_cm - 1e-6:
+            positions.append(round(cur, 2))
+            cur += step_cm
+        if abs(positions[-1] - half_len_cm) > 1e-3:
+            positions.append(round(half_len_cm, 2))
+        return positions
 
     positions = []
     cur = start_cm
@@ -350,6 +438,37 @@ def generate_station_positions_cm(
         positions.append(round(half_len_cm, 2))
 
     return positions
+
+
+def with_comanche_five_cm_station(
+    style_key: str, user_stations: list[dict]
+) -> list[dict]:
+    """Add the legacy-missing 5 cm Comanche row by linear interpolation."""
+    points = sorted(
+        (dict(point) for point in user_stations),
+        key=lambda point: point["s_cm"],
+    )
+    if style_key != "Short Plains (Comanche)":
+        return points
+
+    by_position = {round(float(point["s_cm"]), 2): point for point in points}
+    if 5.0 in by_position or 0.0 not in by_position or 10.0 not in by_position:
+        return points
+
+    start = by_position[0.0]
+    end = by_position[10.0]
+    points.append(
+        {
+            "s_cm": 5.0,
+            "width_mm": (
+                float(start["width_mm"]) + float(end["width_mm"])
+            ) / 2.0,
+            "thickness_mm": (
+                float(start["thickness_mm"]) + float(end["thickness_mm"])
+            ) / 2.0,
+        }
+    )
+    return sorted(points, key=lambda point: point["s_cm"])
 
 
 def _pchip_interpolate(xs: list[float], ys: list[float], x_eval: float) -> float:
@@ -424,7 +543,7 @@ def build_bow_from_10cm_stations(
     eff_recurve_len_m = (recurve_len_cm / 100.0) if has_recurve else 0.0
     eff_recurve_rad = math.radians(recurve_angle_deg) if has_recurve else 0.0
 
-    pts = sorted(user_stations, key=lambda p: p["s_cm"])
+    pts = with_comanche_five_cm_station(style_key, user_stations)
     effective_off_center_mm = (
         float(off_center_mm)
         if has_riser
@@ -459,14 +578,17 @@ def build_bow_from_10cm_stations(
             w_m = max(0.004, _pchip_interpolate(s_pts_m, w_pts_m, s_mid))
             t_m = max(0.003, _pchip_interpolate(s_pts_m, t_pts_m, s_mid))
 
-        sec = compute_exact_cross_section(w_m, t_m, section_type)
         side = compute_unstrung_side_profile(
             s_m=s_mid,
             half_len_m=half_len_m,
             recurve_len_m=eff_recurve_len_m,
             recurve_exit_angle_rad=eff_recurve_rad,
+            initial_reflex_deflex_cm=0.0,
+            initial_reflex_start_m=0.0,
         )
 
+
+        sec = compute_exact_cross_section(w_m, t_m, section_type)
         has_horn = has_fiberglass_belly and not is_rigid
         if (
             belly_key != "None (Wood Belly)"
@@ -543,6 +665,8 @@ def build_bow_from_10cm_stations(
         half_len_m=half_len_m,
         recurve_len_m=eff_recurve_len_m,
         recurve_exit_angle_rad=eff_recurve_rad,
+        initial_reflex_deflex_cm=0.0,
+        initial_reflex_start_m=0.0,
     )
 
     return {
@@ -827,6 +951,8 @@ class CrossSectionDiagramCanvas(QWidget):
         painter.fillRect(self.rect(), QColor("#f8f9fa"))
 
         width_mm, thickness_mm = {
+            "Rectangular": (40.0, 14.0),
+            "Elliptical": (40.0, 14.0),
             "Stadium (Plains Elliptical-Flat)": (44.0, 15.5),
             "D-Section (Longbow)": (32.0, 26.0),
             "Filleted Rectangle (Flatbow/Recurve)": (45.0, 15.0),
@@ -868,7 +994,11 @@ class CrossSectionDiagramCanvas(QWidget):
             wood_gradient.setColorAt(1.0, belly_color)
             painter.setBrush(QBrush(wood_gradient))
 
-        if self._section_type == "Stadium (Plains Elliptical-Flat)":
+        if self._section_type == "Elliptical":
+            path = QPainterPath()
+            path.addEllipse(rect)
+            painter.drawPath(path)
+        elif self._section_type == "Stadium (Plains Elliptical-Flat)":
             radius = shape_height / 2.0
             left_tangent = left + radius
             right_tangent = right - radius
@@ -932,7 +1062,7 @@ class CrossSectionDiagramCanvas(QWidget):
             path.closeSubpath()
             painter.drawPath(path)
         else:
-            fillet_radius = scale * 0.001
+            fillet_radius = scale * 0.002
             path = QPainterPath()
             path.addRoundedRect(rect, fillet_radius, fillet_radius)
             painter.drawPath(path)
@@ -969,12 +1099,7 @@ class CrossSectionDiagramCanvas(QWidget):
             fiberglass_belly_color = QColor("#d4b483")
             fiberglass_belly_color.setAlpha(190)
             painter.fillRect(
-                QRectF(
-                    left,
-                    bottom - shape_height * 0.08,
-                    shape_width,
-                    shape_height * 0.08,
-                ),
+                QRectF(left, bottom - shape_height * 0.08, shape_width, shape_height * 0.08),
                 QBrush(fiberglass_belly_color),
             )
         painter.restore()
@@ -1088,6 +1213,14 @@ class CrossSectionDiagramCanvas(QWidget):
         )
 
         caption = {
+            "Rectangular": (
+                "Iₓ = W·T³/12\n"
+                "W = width  |  T = thickness"
+            ),
+            "Elliptical": (
+                "Iₓ = π·W·T³/64\n"
+                "W = full width  |  T = full thickness"
+            ),
             "Stadium (Plains Elliptical-Flat)": (
                 "R = T/2; W = (W - T) + 2R\n"
                 "W = full width  |  T = total thickness"
@@ -1097,12 +1230,12 @@ class CrossSectionDiagramCanvas(QWidget):
                 "W = flat-back width  |  T = total depth"
             ),
             "Filleted Rectangle (Flatbow/Recurve)": (
-                "r = 1 mm; section = W x T\n"
+                "r = 2 mm; section = W x T\n"
                 "W = outside width  |  T = total thickness"
             ),
         }.get(
             self._section_type,
-            "r = 1 mm; section = W x T\nW = outside width  |  T = total thickness",
+            "r = 2 mm; section = W x T\nW = outside width  |  T = total thickness",
         )
         painter.setPen(QPen(QColor("#546e7a")))
         painter.drawText(
@@ -1153,6 +1286,9 @@ class _SavedBowStretchCanvas(QWidget):
             "Sinew Backing": QColor("#ead9b8"),
             "Unidirectional Fiberglass (1.0 mm Strip)": QColor("#d4b483"),
         }.get(backing, back_color)
+        fiberglass_belly = (
+            belly == "Unidirectional Fiberglass (1.0 mm Strip)"
+        )
         horn_color = QColor("#262629") if "horn" in belly.lower() else belly_color
 
         margin_top = 24.0
@@ -1193,7 +1329,7 @@ class _SavedBowStretchCanvas(QWidget):
                 if station.get("has_horn", False):
                     painter.setPen(QPen(horn_color, max(1.5, wood_width * 0.2)))
                     painter.drawLine(points[index], points[index + 1])
-                if station.get("has_fiberglass_belly", False):
+                if fiberglass_belly and station.get("has_fiberglass_belly", False):
                     painter.setPen(
                         QPen(QColor("#d4b483"), max(1.5, wood_width * 0.18))
                     )
@@ -1358,6 +1494,7 @@ class BowGeometryWindow(QWidget):
         self.recurve_angle_spin.setValue(45.0)
         self.recurve_angle_spin.setSuffix(" °")
 
+
         self.section_label = QLabel()
         self.side_rule_label = QLabel()
         self.material_info_label = QLabel()
@@ -1376,9 +1513,17 @@ class BowGeometryWindow(QWidget):
         form.addRow("Recurve Arc Length:", self.recurve_len_spin)
         form.addRow("Recurve Exit Angle:", self.recurve_angle_spin)
         form.addRow("Material Specs:", self.material_info_label)
+        self._standard_riser_label = form.labelForField(self.riser_spin)
+        self._standard_recurve_length_label = form.labelForField(
+            self.recurve_len_spin
+        )
+        self._standard_recurve_angle_label = form.labelForField(
+            self.recurve_angle_spin
+        )
         setup_group.setLayout(form)
 
-        stations_group = QGroupBox("Limb Stations Every 10 cm (From Riser / Center to Tip)")
+        stations_group = QGroupBox("Limb Stations (From Riser / Center to Tip)")
+        self.stations_group = stations_group
         stations_layout = QVBoxLayout()
         self.station_hint_label = QLabel()
         stations_layout.addWidget(self.station_hint_label)
@@ -1450,14 +1595,15 @@ class BowGeometryWindow(QWidget):
     def open_tillering_window(self):
         if self.tillering_window is None:
             return
-        self.tillering_window.recalculate_all()
+        self.tillering_window.reset_draw_to_brace()
         self.tillering_window.show()
         self.tillering_window.raise_()
         self.tillering_window.activateWindow()
 
     def _on_style_changed(self, style_key: str):
         style = BOW_STYLES[style_key]
-        self.section_label.setText(f"<b>{style['section_type']}</b>")
+        section_type = style["section_type"]
+        self.section_label.setText(f"<b>{section_type}</b>")
         has_riser = style["has_riser"]
         self.riser_offset_spin.setEnabled(has_riser)
         self.auto_handle_offcenter_label.setVisible(not has_riser)
@@ -1466,7 +1612,7 @@ class BowGeometryWindow(QWidget):
             4.0 if style_key == "Flatbow" else 2.0
         )
         self.riser_offset_spin.blockSignals(False)
-        self.cross_section_canvas.set_section_type(style["section_type"])
+        self.cross_section_canvas.set_section_type(section_type)
 
         self.ntn_spin.blockSignals(True)
         self.ntn_spin.setValue(style["default_ntn_cm"])
@@ -1497,6 +1643,10 @@ class BowGeometryWindow(QWidget):
         self.recurve_angle_spin.blockSignals(False)
 
         self._rebuild_station_table()
+        if self.tillering_window is not None:
+            self.tillering_window.start_new_bow_design()
+
+
 
     def _load_saved_bow(self):
         if not SAVED_BOWS_FILE.exists():
@@ -1561,8 +1711,15 @@ class BowGeometryWindow(QWidget):
         selected_row = bow_list.currentRow()
         if not 0 <= selected_row < len(valid_records):
             return
-        record = valid_records[selected_row]
+        self.load_saved_bow_record(valid_records[selected_row])
 
+    def load_saved_bow_record(self, record, edit_mode=False):
+        if (
+            not isinstance(record, dict)
+            or record.get("style_key") not in BOW_STYLES
+            or not isinstance(record.get("user_stations"), list)
+        ):
+            raise ValueError("The saved bow record has invalid geometry.")
         self.style_combo.setCurrentText(record["style_key"])
         if record.get("material_key") in BOW_MATERIALS:
             self.material_combo.setCurrentText(record["material_key"])
@@ -1586,9 +1743,18 @@ class BowGeometryWindow(QWidget):
             float(record.get("recurve_angle_deg", style["default_recurve_angle_deg"]))
         )
 
+        valid_station_records = [
+            station
+            for station in record["user_stations"]
+            if isinstance(station, dict)
+            and {"s_cm", "width_mm", "thickness_mm"} <= station.keys()
+        ]
+        normalized_stations = with_comanche_five_cm_station(
+            record["style_key"], valid_station_records
+        )
         station_records = {
             round(float(station["s_cm"]), 2): station
-            for station in record["user_stations"]
+            for station in normalized_stations
             if isinstance(station, dict)
             and {"s_cm", "width_mm", "thickness_mm"} <= station.keys()
         }
@@ -1606,25 +1772,40 @@ class BowGeometryWindow(QWidget):
                     float(saved_station["thickness_mm"])
                 )
         self._recalculate_model()
+        if self.tillering_window is not None and edit_mode:
+            self.tillering_window.prepare_saved_bow_for_edit(record)
+        elif self.tillering_window is not None:
+            self.tillering_window.start_new_bow_design()
 
     def _rebuild_station_table(self):
         style_key = self.style_combo.currentText()
         style = BOW_STYLES[style_key]
         ntn_cm = self.ntn_spin.value()
         riser_cm = self.riser_spin.value() if style["has_riser"] else 0.0
-
-        if style["has_riser"] and riser_cm >= ntn_cm - 20.0:
+        has_riser = style["has_riser"]
+        if has_riser and riser_cm >= ntn_cm - 20.0:
             riser_cm = max(10.0, ntn_cm - 20.0)
-            self.riser_spin.blockSignals(True)
-            self.riser_spin.setValue(riser_cm)
-            self.riser_spin.blockSignals(False)
+            riser_spin = self.riser_spin
+            riser_spin.blockSignals(True)
+            riser_spin.setValue(riser_cm)
+            riser_spin.blockSignals(False)
 
-        positions = generate_station_positions_cm(ntn_cm, riser_cm, step_cm=10.0)
+        positions = generate_station_positions_cm(
+            ntn_cm,
+            riser_cm,
+            step_cm=10.0,
+            style_key=style_key,
+        )
+        self.stations_group.setTitle(
+            "Limb Stations Every 5 cm at Handle, Then 10 cm"
+            if style_key == "Short Plains (Comanche)"
+            else "Limb Stations Every 10 cm"
+        )
         self.station_hint_label.setText(
             f"Half-bow length: {ntn_cm/2.0:.1f} cm | "
             + (
                 f"Rigid riser ends at s = {riser_cm/2.0:.1f} cm"
-                if style["has_riser"]
+                if has_riser
                 else "Bend-through-handle (starts at center s = 0.0 cm)"
             )
         )
@@ -1719,6 +1900,10 @@ class BowGeometryWindow(QWidget):
             recurve_angle_deg=recurve_deg,
             belly_key=belly_key,
             off_center_mm=off_center_mm,
+        )
+        from experiment_engine import compute_refined_bow_mass_g
+        self.current_bow_model["total_bow_mass_g"] = compute_refined_bow_mass_g(
+            self.current_bow_model
         )
         self.cross_section_canvas.set_material_colors(
             mat["colors"],

@@ -6,40 +6,56 @@ and belly/back fiber strains on real bow dimensions before integrating into the 
 """
 
 import math
-from bow_geometry import build_bow_from_10cm_stations, generate_station_positions_cm
+from bow_geometry import (
+    build_bow_from_10cm_stations,
+    generate_station_positions_cm,
+    local_section_width,
+)
 from bow_material import BOW_BACKINGS, BOW_BELLY_LAMINATES, get_bow_material
 
 N_TO_LBS = 0.224808943
 M_TO_IN = 39.3700787
+HEAT_TREATED_COMPRESSION_MODULUS_MULTIPLIER = 1.10
+HEAT_TREATED_COMPRESSION_YIELD_MULTIPLIER = 1.10
 
 
 def fiber_section_strain_energy_and_stress(
-    station: dict,
     delta_kappa: float,
-    e_pa: float,
-    sigma_c_yield_pa: float,
+    e_eff_pa: float,
+    c_back: float,
+    c_belly: float,
+    tensile_ultimate_pa: float,
+    compression_yield_pa: float,
     mor_pa: float,
-    sigma_t_ult_pa: float,
+    width_m: float,
+    thickness_m: float,
+    profile: str,
     num_fibers: int = 24,
     compression_modulus_pa: float | None = None,
+    neutral_axis_from_back_m: float | None = None,
+    back_outer_distance_m: float | None = None,
+    belly_outer_distance_m: float | None = None,
+    back_face_modulus_pa: float | None = None,
+    back_face_tensile_ultimate_pa: float | None = None,
+    belly_face_modulus_pa: float | None = None,
+    belly_face_compression_ultimate_pa: float | None = None,
     compression_ultimate_pa: float | None = None,
 ) -> dict:
     """
     Discretize the cross-section thickness into `num_fibers` layers from back (-c_back)
-    to belly (+c_belly). Compute exact fiber strain eps = y * delta_kappa,
+    to belly (+c_belly), weighting each fiber by its local section width. Compute
+    exact fiber strain eps = y * delta_kappa,
     elasto-plastic belly compression stress (Ramberg-Osgood plateau),
     elastic strain energy density [J/m], and bending moment [N*m].
     """
     dk = abs(delta_kappa)
-    t_m = station.get("core_thickness_m", station["thickness_m"])
-    area_m2 = station["area_m2"]
-    c_back = station.get("core_c_back_m", station["c_back_m"])
-    neutral_axis_from_back_m = station.get(
-        "neutral_axis_from_core_back_m", c_back
+    e_comp_pa = (
+        e_eff_pa if compression_modulus_pa is None else compression_modulus_pa
     )
-    e_comp_pa = e_pa if compression_modulus_pa is None else compression_modulus_pa
+    if not math.isfinite(e_comp_pa) or e_comp_pa <= 0.0:
+        raise ValueError("Compression modulus must be a positive finite value.")
 
-    if dk < 1e-9 or station["is_rigid"]:
+    if dk < 1e-9:
         return {
             "energy_per_m_j": 0.0,
             "moment_nm": 0.0,
@@ -49,70 +65,96 @@ def fiber_section_strain_energy_and_stress(
             "failure_mode": "Safe",
         }
 
-    # חלוקת שטח החתך לשכבות סיבים אופקיות (קוביות לאורך העובי)
-    dy = t_m / num_fibers
-    da = area_m2 / num_fibers  # קירוב שכבות שוות-שטח ביחס לעובי
-
     # סף קריסה בבטן בכפיפה (מעוות קריטי בעץ אלסטי לפני Chrysals ממשיים)
-    eps_c_yield = sigma_c_yield_pa / e_comp_pa
+    eps_c_yield = compression_yield_pa / e_comp_pa
     compression_failure_stress_pa = (
         1.15 * mor_pa
         if compression_ultimate_pa is None
         else compression_ultimate_pa
     )
     eps_c_crush = compression_failure_stress_pa / e_comp_pa
-    eps_t_break = sigma_t_ult_pa / e_pa
+    eps_t_break = tensile_ultimate_pa / e_eff_pa
+    neutral_axis_from_back = (
+        c_back if neutral_axis_from_back_m is None else neutral_axis_from_back_m
+    )
 
     energy_per_m = 0.0
     moment_nm = 0.0
+    total_area = 0.0
+    plastic_area = 0.0
 
-    for k in range(num_fibers):
+    for j in range(num_fibers):
+        dy = max(1e-6, float(thickness_m)) / num_fibers
+        y_from_back = (j + 0.5) * dy
         # y נמדד מהציר הניטרלי: שלילי בגב (מתיחה), חיובי בבטן (לחיצה)
-        y = (k + 0.5) * dy - neutral_axis_from_back_m
+        y = y_from_back - neutral_axis_from_back
+        da = local_section_width(y_from_back, width_m, thickness_m, profile) * dy
+        total_area += da
         eps = y * dk
+        sig_lin = e_comp_pa * eps
+        if sig_lin > compression_yield_pa:
+            plastic_area += da
 
         if eps < 0.0:
             # סיב בגב (מתיחה אלסטית ליניארית)
             eps_t = abs(eps)
-            sigma = e_pa * eps_t
+            sigma = e_eff_pa * eps_t
             u_dens = 0.5 * sigma * eps_t
             moment_nm += sigma * abs(y) * da
             energy_per_m += u_dens * da
         else:
             # סיב בבטן (לחיצה: ליניארי עד yield ואז מישור אלסטי-פלסטי ריאליסטי בעץ)
             if eps <= eps_c_yield:
-                sigma = e_comp_pa * eps
+                sigma = sig_lin
                 u_dens = 0.5 * sigma * eps
             else:
                 # התעגלות הדרגתית (Nonlinear wood compression behavior)
                 over_eps = eps - eps_c_yield
                 plastic_slope = 0.28 * e_comp_pa
-                sigma = sigma_c_yield_pa + plastic_slope * over_eps
+                sigma = compression_yield_pa + plastic_slope * over_eps
                 u_dens = (
-                    0.5 * sigma_c_yield_pa * eps_c_yield
-                    + sigma_c_yield_pa * over_eps
+                    0.5 * compression_yield_pa * eps_c_yield
+                    + compression_yield_pa * over_eps
                     + 0.5 * plastic_slope * (over_eps**2)
                 )
             moment_nm += sigma * y * da
             energy_per_m += u_dens * da
 
-    belly_core_distance_m = t_m - neutral_axis_from_back_m
-    belly_eps = belly_core_distance_m * dk
-    back_eps = neutral_axis_from_back_m * dk
+    plastic_ratio = plastic_area / max(total_area, 1e-12)
+    if not math.isfinite(plastic_ratio) or not 0.0 <= plastic_ratio <= 1.0:
+        raise ValueError("Plastic fiber area ratio must be between 0 and 1.")
+    belly_core_distance = (
+        c_belly
+        if neutral_axis_from_back_m is None
+        else thickness_m - neutral_axis_from_back
+    )
+    belly_eps = belly_core_distance * dk
+    back_eps = neutral_axis_from_back * dk
 
     belly_ratio = belly_eps / eps_c_crush
     back_ratio = back_eps / eps_t_break
-    fiberglass = get_bow_material("Unidirectional Fiberglass")
-    if station.get("has_fiberglass_belly", False):
-        belly_eps = station["c_belly_m"] * dk
-        belly_ratio = belly_eps / (
-            fiberglass["compression_ultimate_pa"]
-            / fiberglass["E_compression_pa"]
+    if belly_face_modulus_pa is not None:
+        outer_belly_distance = (
+            belly_core_distance
+            if belly_outer_distance_m is None
+            else belly_outer_distance_m
         )
-    if station.get("has_fiberglass_back", False):
-        back_eps = station["c_back_m"] * dk
-        back_ratio = back_eps / (
-            fiberglass["tensile_ultimate_pa"] / fiberglass["E_tension_pa"]
+        belly_ratio = (
+            outer_belly_distance * dk
+            / (
+                belly_face_compression_ultimate_pa
+                / belly_face_modulus_pa
+            )
+        )
+    if back_face_modulus_pa is not None:
+        outer_back_distance = (
+            neutral_axis_from_back
+            if back_outer_distance_m is None
+            else back_outer_distance_m
+        )
+        back_ratio = (
+            outer_back_distance * dk
+            / (back_face_tensile_ultimate_pa / back_face_modulus_pa)
         )
     failure_ratio = max(belly_ratio, back_ratio)
 
@@ -137,6 +179,7 @@ def solve_bow_fiber_virtual_work(
     brace_height_cm: float,
     target_draw_inches: float,
     num_steps: int = 24,
+    heat_treated_belly: bool = False,
 ) -> list[dict]:
     """
     Solve the bow draw curve by prescribing smooth normalized curvature shapes
@@ -154,15 +197,31 @@ def solve_bow_fiber_virtual_work(
     e_eff = mat.get("E_tension_pa", mat["youngs_modulus_pa"]) * backing[
         "stiffness_multiplier"
     ]
-    e_comp_eff = (
+    compression_modulus_multiplier = (
+        HEAT_TREATED_COMPRESSION_MODULUS_MULTIPLIER
+        if heat_treated_belly
+        else 1.0
+    )
+    compression_yield_multiplier = (
+        HEAT_TREATED_COMPRESSION_YIELD_MULTIPLIER
+        if heat_treated_belly
+        else 1.0
+    )
+    e_comp_base = (
         mat.get("E_compression_pa", e_eff)
         if bow_model["material_key"] == "Unidirectional Fiberglass"
         else e_eff
     )
-    compression_ultimate_pa = mat.get("compression_ultimate_pa")
-    sigma_c_yield = mat["compression_yield_pa"] * backing["compression_multiplier"]
+    e_comp_eff = e_comp_base * compression_modulus_multiplier
+    sigma_c_yield = (
+        mat["compression_yield_pa"]
+        * backing["compression_multiplier"]
+        * compression_yield_multiplier
+    )
     mor_pa = mat["mor_pa"] * backing["compression_multiplier"]
     sigma_t_ult = mat["tensile_ultimate_pa"] * backing["tensile_multiplier"]
+    fiberglass = get_bow_material("Unidirectional Fiberglass")
+    compression_ultimate_pa = mat.get("compression_ultimate_pa")
 
     half_len_m = bow_model["half_length_m"]
     brace_y_m = brace_height_cm / 100.0
@@ -267,39 +326,59 @@ def solve_bow_fiber_virtual_work(
             )
             station_sigma_c_yield = sigma_c_yield * station_belly_multiplier
             station_mor_pa = mor_pa * station_belly_multiplier
+            has_fiberglass_back = st.get("has_fiberglass_back", False)
+            has_fiberglass_belly = st.get("has_fiberglass_belly", False)
+            core_thickness_m = st.get("core_thickness_m", st["thickness_m"])
+            neutral_axis_from_back_m = st.get(
+                "neutral_axis_from_core_back_m", st["c_back_m"]
+            )
             res = fiber_section_strain_energy_and_stress(
-                st,
-                dk,
-                e_eff,
-                station_sigma_c_yield,
-                station_mor_pa,
-                sigma_t_ult,
+                delta_kappa=dk,
+                e_eff_pa=e_eff,
+                c_back=st.get("core_c_back_m", st["c_back_m"]),
+                c_belly=st.get("core_c_belly_m", st["c_belly_m"]),
+                tensile_ultimate_pa=sigma_t_ult,
+                compression_yield_pa=station_sigma_c_yield,
+                mor_pa=station_mor_pa,
+                width_m=st["width_m"],
+                thickness_m=core_thickness_m,
+                profile=bow_model["section_type"],
                 compression_modulus_pa=e_comp_eff,
+                neutral_axis_from_back_m=neutral_axis_from_back_m,
+                back_outer_distance_m=st["c_back_m"],
+                belly_outer_distance_m=st["c_belly_m"],
+                back_face_modulus_pa=(
+                    fiberglass["E_tension_pa"] if has_fiberglass_back else None
+                ),
+                back_face_tensile_ultimate_pa=(
+                    fiberglass["tensile_ultimate_pa"]
+                    if has_fiberglass_back
+                    else None
+                ),
+                belly_face_modulus_pa=(
+                    fiberglass["E_compression_pa"] if has_fiberglass_belly else None
+                ),
+                belly_face_compression_ultimate_pa=(
+                    fiberglass["compression_ultimate_pa"]
+                    if has_fiberglass_belly
+                    else None
+                ),
                 compression_ultimate_pa=compression_ultimate_pa,
             )
             # שתי זרועות סימטריות
             total_energy_j += 2.0 * res["energy_per_m_j"] * st["ds_m"]
 
-            core_thickness_m = st.get("core_thickness_m", st["thickness_m"])
-            neutral_axis_from_back_m = st.get(
-                "neutral_axis_from_core_back_m", st["c_back_m"]
+            core_back_distance = neutral_axis_from_back_m
+            core_belly_distance = core_thickness_m - neutral_axis_from_back_m
+            belly_distance = (
+                st["c_belly_m"] if has_fiberglass_belly else core_belly_distance
             )
-            has_fiberglass_back = st.get("has_fiberglass_back", False)
-            has_fiberglass_belly = st.get("has_fiberglass_belly", False)
-            belly_distance_m = (
-                st["c_belly_m"]
-                if has_fiberglass_belly
-                else core_thickness_m - neutral_axis_from_back_m
+            back_distance = (
+                st["c_back_m"] if has_fiberglass_back else core_back_distance
             )
-            back_distance_m = (
-                st["c_back_m"]
-                if has_fiberglass_back
-                else neutral_axis_from_back_m
-            )
-            belly_strain = belly_distance_m * abs(dk)
-            back_strain = back_distance_m * abs(dk)
+            belly_strain = belly_distance * abs(dk)
+            back_strain = back_distance * abs(dk)
             eps_c_yield = station_sigma_c_yield / e_comp_eff
-            fiberglass = get_bow_material("Unidirectional Fiberglass")
             if has_fiberglass_belly:
                 belly_stress_pa = fiberglass["E_compression_pa"] * belly_strain
             elif belly_strain <= eps_c_yield:
@@ -411,6 +490,7 @@ def simulate_full_draw_curve_fiber(
     max_draw_inches: float,
     arrow_mass_g: float = 30.0,
     num_draw_steps: int = 24,
+    heat_treated_belly: bool = False,
 ) -> dict:
     """Run the fiber virtual-work model and return tillering-compatible metrics."""
     brace_draw_inches = brace_height_cm / 2.54
@@ -420,6 +500,7 @@ def simulate_full_draw_curve_fiber(
         brace_height_cm=brace_height_cm,
         target_draw_inches=target_draw_inches,
         num_steps=max(1, num_draw_steps),
+        heat_treated_belly=heat_treated_belly,
     )
     target_draw_y_m = target_draw_inches * 0.0254
     brace_state = states[0]
